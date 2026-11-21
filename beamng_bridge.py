@@ -27,13 +27,24 @@ import subprocess
 import time
 import csv
 import json
+import shutil
 import importlib.util
 
 import beamngpy
 from beamngpy import BeamNGpy, Scenario, Vehicle, ProceduralCylinder, ProceduralCube
 
-from scenario import OBSTACLES, ROUGHNESS
 from roughness import load_roughness_zones, terrain_height
+from make_beamng_scenario import build as build_scenario, master_path, read_master
+
+# ============ SCENARIO ============
+# config.json OBSTACLES_FILE (data/beamng_rl/scenario.json) is the master: obstacle circles
+# + roughness zones (beamng-rl, Log/26). The MPPI layers are rebuilt from it right here, on
+# every start, so editing scenario.json is all a new layout takes. The bridge spawns these
+# obstacles and builds the heightmap from these zones; the C++ reads the same file and the
+# layers through the same config.json. (The TOK 2026 paper setup is commit 8d726bb.)
+build_scenario()
+SCENARIO_FILE = master_path()
+OBSTACLES, ROUGHNESS = read_master(SCENARIO_FILE)
 
 # ============ USER SETTINGS ============
 BNG_HOME = r"D:\BeamNG.tech.v0.38.5.0"   # folder containing tech.key
@@ -45,39 +56,20 @@ MPPI_EXE = "MppiCpp.exe"
 CPP_LISTEN_PORT = 5005
 PY_LISTEN_PORT  = 5006
 
-# All per-step run logs go here (one csv per controller/mode), keeping the project root clean.
-# The file name only encodes the controller and the mode, so two scenarios writing into the
-# same folder silently overwrite each other - that cost us the paper's oval logs three times
-# (recovered from git each time). Point MPPI_RUNS_DIR at a per-scenario folder instead:
-#     set MPPI_RUNS_DIR=runs/figure8&& python beamng_bridge.py jax step
-RUNS_DIR = os.environ.get("MPPI_RUNS_DIR", "runs")
+# Every run gets its own timestamped folder (with a copy of the scenario.json it drove,
+# since that file gets edited), so nothing is ever overwritten. MPPI_RUNS_DIR overrides it.
+RUNS_DIR = os.environ.get("MPPI_RUNS_DIR") or os.path.join(
+    "runs", "beamng_rl", time.strftime("%Y%m%d_%H%M%S"))
 
-# --- Controller under test (SWAPPABLE for the MPPI speed benchmark) ---
-# The harness (this bridge, BeamNG, path, obstacles, metrics) stays identical; only the
-# "brain" behind the UDP protocol changes, so the comparison is apples-to-apples.
-# Usage:  python beamng_bridge.py [controller] [mode]
-#
-# controller (arg 1, or MPPI_CONTROLLER env; default "cpp"):
-#   cpp    -> our C++/CUDA MPPI (MppiCpp.exe)
-#   python -> competitor python_simple_mppi (MizuhoAOKI)
-#   jax    -> competitor jax-mppi (jlehtomaa, Williams 2017)
-#   torch  -> competitor pytorch_mppi (UM-ARM-Lab, Williams 2017)
-CONTROLLER = (sys.argv[1] if len(sys.argv) > 1
-              else os.environ.get("MPPI_CONTROLLER", "cpp")).lower()
-
-# mode (arg 2, or MPPI_MODE env; default "step"):
-#   step     -> benchmark mode. The sim is paused while the controller thinks, then advanced
-#               exactly one tick (a true 20 Hz) per control. This is deterministic and
-#               independent of wall-clock speed, so a slow and a fast controller face the
-#               same dynamics. Without it BeamNG free-runs during the solve: the car drifts
-#               by ~v*t, a slow controller goes unstable, and a fast one ends up controlling
-#               at a lower, wall-clock-dependent rate - measured ~5 Hz for C++ against 20 Hz
-#               for Python.
-#   realtime -> demo mode. No pausing; the simulation runs at real time and the controller
-#               has to keep up, needing solve < 50 ms. This shows whether a controller is
-#               genuinely real-time capable, but it is not a fair basis for benchmarking.
-MODE = (sys.argv[2] if len(sys.argv) > 2
-        else os.environ.get("MPPI_MODE", "step")).lower()
+# Usage:  python beamng_bridge.py [mode]       (mode: arg 1 or MPPI_MODE env)
+#   realtime -> default. No pausing; the simulation runs at real time and the controller
+#               has to keep up (solve < 50 ms): how it drives the live sim (Log/26).
+#   step     -> the sim is paused while the controller thinks, then advanced exactly one
+#               tick (a true 20 Hz) per control: deterministic, independent of wall-clock
+#               speed. Without pausing BeamNG free-runs during the solve, so the control
+#               rate depends on the loop's round-trips (~25 Hz here).
+MODE = (sys.argv[1] if len(sys.argv) > 1
+        else os.environ.get("MPPI_MODE", "realtime")).lower()
 if MODE not in ("step", "realtime"):
     print(f"[Bridge] WARNING: unknown mode '{MODE}', falling back to 'step'.")
     MODE = "step"
@@ -92,10 +84,8 @@ DRAW_TRAJECTORY = os.environ.get("MPPI_DRAW", "1" if MODE == "step" else "0") ==
 # step / draw / controller). Set MPPI_PROFILE=0 to silence.
 PROFILE_LOOP = os.environ.get("MPPI_PROFILE", "1") == "1"
 
-# The pure-Python competitor is ~1000x slower per solve, so it needs a generous
-# control-reply timeout. JAX is fast (~12 ms) but its first call JIT-compiles (~0.6 s),
-# so give it some slack too. C++ is fast, so 5 s comfortably catches real hangs.
-RECV_TIMEOUT = {"python": 60.0, "jax": 30.0, "torch": 30.0}.get(CONTROLLER, 5.0)
+# Control-reply timeout: the C++ solve takes a few ms, so 5 s only catches real hangs.
+RECV_TIMEOUT = 5.0
 
 
 with open("config.json", 'r') as f:
@@ -104,15 +94,17 @@ with open("config.json", 'r') as f:
 # --- PATH SELECTION ---
 PATH_CSV = data["REF_PATH_FILE"]
 
-# Uneven terrain: off by default, so every existing flat-ground run is unaffected.
-# MPPI_ROUGH=1 loads the scenario.ROUGHNESS heightmap after spawn calibration.
-ROUGH_TERRAIN = os.environ.get("MPPI_ROUGH", "0") == "1"
+# Uneven terrain: the heightmap built from the master's roughness zones, loaded after spawn
+# calibration. On by default (the zones are the point); MPPI_ROUGH=0 for flat ground.
+ROUGH_TERRAIN = os.environ.get("MPPI_ROUGH", "1") == "1"
+# Layer weights the C++ reads from this same config.json (printed at start-up).
+W_OBS = data.get("OBSTACLE_COSTMAP_WEIGHT", 0.0)
+W_ROUGH = data.get("ROUGHNESS_COST_WEIGHT", 0.0)
 TERRAIN_CFG = data.get("TERRAIN", {"size": 256, "resolution": 1.0,
                                    "z_max": 1.0, "material": "Dirt"})
 
-# Obstacles come from the same source as the C++ CBF and the obstacle costmap
-# (scenario.py OBSTACLES, imported above), in the MPPI frame as [x, y, r] circles or
-# [x, y, w, h] rectangles. They are spawned physically here so that the MPPI, which
+# Obstacles come from the same master the C++ CBF reads (OBSTACLES, loaded above), in the
+# MPPI frame as [x, y, r] circles. They are spawned physically here so that the MPPI, which
 # avoids them via the CBF, and the real car, which collides with them, agree.
 
 # Effective steering angle [rad] at full lock (steering=1.0) for the BeamNG etk800.
@@ -177,32 +169,16 @@ def accel_to_throttle_brake(accel_cmd, v, _state=[0.0]):
         brake = min(-u, 1.0)
     return throttle, brake
 
-# Launches the selected controller, either the C++ exe or a Python competitor. They speak
-# the same UDP protocol, so the rest of the harness is unaffected by the choice.
+# Launches the C++/CUDA MPPI (MppiCpp.exe in "beamng" mode); it reads config.json itself.
 def launch_mppi(cpp_listen_port, py_send_port):
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
-
-    if CONTROLLER in ("python", "jax", "torch"):
-        wrapper_name = {"python": "run_python_mppi.py", "jax": "run_jax_mppi.py",
-                        "torch": "run_torch_mppi.py"}[CONTROLLER]
-        label = {"python": "python_simple_mppi (MizuhoAOKI)",
-                 "jax": "jax-mppi (jlehtomaa, Williams 2017 / JAX)",
-                 "torch": "pytorch_mppi (UM-ARM-Lab, Williams 2017 / PyTorch)"}[CONTROLLER]
-        wrapper = os.path.join(script_dir, "competitors", wrapper_name)
-        if not os.path.isfile(wrapper):
-            print(f"[Bridge] ERROR: competitor wrapper not found: {wrapper}")
-            return None
-        cmd = [sys.executable, wrapper, str(cpp_listen_port), str(py_send_port)]
-        print(f"[Bridge] Controller = {label} [COMPETITOR]")
-    else:
-        exe_path = os.path.join(script_dir, MPPI_EXE)
-        if not os.path.isfile(exe_path):
-            print(f"[Bridge] ERROR: MPPI exe not found: {exe_path}")
-            print("[Bridge] Build the C++ project first (e.g. build_and_run.bat).")
-            return None
-        cmd = [exe_path, str(cpp_listen_port), str(py_send_port), "beamng"]
-        print("[Bridge] Controller = C++/CUDA (MppiCpp.exe) [OURS]")
+    exe_path = os.path.join(script_dir, MPPI_EXE)
+    if not os.path.isfile(exe_path):
+        print(f"[Bridge] ERROR: MPPI exe not found: {exe_path}")
+        print("[Bridge] Build the C++ project first (build.bat).")
+        return None
+    cmd = [exe_path, str(cpp_listen_port), str(py_send_port), "beamng"]
 
     print(f"[Bridge] Launching: {' '.join(cmd)}")
     # stdout/stderr shared with this terminal; controller logs appear here.
@@ -230,13 +206,11 @@ def full_stop(vehicle, bng, ticks=40):
 
 
 # ======================================================================
-# UNEVEN TERRAIN  -  scenario.ROUGHNESS -> BeamNG heightmap
+# UNEVEN TERRAIN  -  the master's roughness zones -> BeamNG heightmap
 # ======================================================================
-# This is a SIMULATOR-side disturbance only. No controller sees the terrain: all four
-# compared implementations keep the identical cost function they use on flat ground, so
-# the comparison stays apples-to-apples and the rough ground only widens the gap between
-# the kinematic model and the soft-body vehicle. Ported from the offroad branch, minus
-# the roughness stage-cost term that branch also carries.
+# The physical ground. The MPPI sees the same zones only as a cost, through the roughness
+# layer (config.json ROUGHNESS_FILE); its model stays flat. In the TOK 2026 paper this was
+# a simulator-only disturbance that no controller saw (commit 8d726bb).
 def _load_terrain_importer():
     """Load Terrain_Importer in ISOLATION (beamngpy.tools/__init__ pulls in fastapi)."""
     p = os.path.join(os.path.dirname(beamngpy.__file__), "tools", "terrain_import.py")
@@ -262,7 +236,7 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
 
     Every heightmap pixel is mapped world -> MPPI with the bridge's OWN world_to_mppi
     transform before terrain_height is evaluated, so the bumps land on the MPPI
-    coordinates from scenario.py - the same frame the controller drives in.
+    coordinates of the master scenario.json - the same frame the controller drives in.
 
     Returns True if the terrain was loaded. On any failure the caller can simply carry
     on with flat ground; nothing else in the control loop depends on this.
@@ -327,13 +301,16 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
 
 def main():
     print(f"[Bridge] MODE = {MODE.upper()}  "
-          + ("(sim paused during the solve -> true 20 Hz, deterministic, fair benchmark)"
+          + ("(sim paused during the solve -> true 20 Hz, deterministic)"
              if MODE == "step" else
-             "(sim runs in real time; the controller must keep up - solve < 50 ms. DEMO)"))
+             "(sim runs in real time; the controller must keep up - solve < 50 ms)"))
     # Log the switches that affect timing results, so it stays clear afterwards which run
     # was taken under which settings (see Log/13 on frame sync).
     print(f"[Bridge] DRAW_TRAJECTORY = {int(DRAW_TRAJECTORY)} | "
           f"PAUSE_DURING_SOLVE = {int(PAUSE_DURING_SOLVE)} | PROFILE = {int(PROFILE_LOOP)}")
+    # (main() has its own local 'data' - the UDP packet - so no config reads in here.)
+    print(f"[Bridge] Scenario = {os.path.relpath(SCENARIO_FILE)} | rough ground = "
+          f"{int(ROUGH_TERRAIN)} | w_obs = {W_OBS:g}, w_rough = {W_ROUGH:g} | logs -> {RUNS_DIR}")
 
     # --- Launch C++ MPPI exe ---
     mppi_proc = launch_mppi(CPP_LISTEN_PORT, PY_LISTEN_PORT)
@@ -553,9 +530,9 @@ def main():
                 except Exception as e:
                     print(f"[Bridge] Terrain import failed ({e}) - continuing on flat ground.")
             else:
-                print("[Bridge] MPPI_ROUGH=1 but scenario.ROUGHNESS is empty - flat ground.")
+                print("[Bridge] The scenario has no roughness zones - flat ground.")
         else:
-            print("[Bridge] Flat ground (set MPPI_ROUGH=1 for the uneven-terrain run).")
+            print("[Bridge] Flat ground (MPPI_ROUGH=0).")
 
         # --- Is the C++ MPPI exe still running? ---
         if mppi_proc.poll() is not None:
@@ -587,17 +564,10 @@ def main():
         last_print_step = 0
 
         # --- Per-step trajectory log (diagnostics only; no effect on driving) ---
-        # Name the log by controller so the benchmark runs don't overwrite each other.
-        # realtime is a demo mode -> separate file, so it never clobbers benchmark data.
-        # MPPI_LAMBDA (torch competitor only) also gets its own file, so the "identical
-        # config" run and the "lambda tuned for its parameterisation" run both survive.
-        _lam_tag = ""
-        if CONTROLLER == "torch" and os.environ.get("MPPI_LAMBDA"):
-            _lam_tag = "_lam" + os.environ["MPPI_LAMBDA"].replace(".", "p")
         os.makedirs(RUNS_DIR, exist_ok=True)
+        shutil.copy(SCENARIO_FILE, RUNS_DIR)    # the layout this run drove, next to its log
         run_log_name = os.path.join(
-            RUNS_DIR, f"run_log_{CONTROLLER}{_lam_tag}.csv" if MODE == "step"
-            else f"run_log_{CONTROLLER}{_lam_tag}_realtime.csv")
+            RUNS_DIR, "run_log_cpp.csv" if MODE == "step" else "run_log_cpp_realtime.csv")
         run_log = open(run_log_name, "w", newline="")
         # step_ms = how long bng.control.step(1) took in the PREVIOUS iteration, i.e. how
         # long BeamNG needed to advance one tick and present a frame. In step mode the C++

@@ -6,11 +6,9 @@ Log
 paper
 .claude
 __pycache__
-# Cloned competitor repos (external, reproducible via clone) + run outputs
-competitors/python_simple_mppi/
-competitors/jax_mppi/
-competitors/*_timing.csv
-# Generated analysis/comparison figures (regenerate with analyze_run.py / compare_mppi.py)
-/mppi_comparison*.png
-/run_log_*_analysis.png
+# Run analysis figures (analyze_run.py writes them next to their log)
+runs/**/*_analysis.png
 
+# RL work files: per-episode scenario files and controller logs are rewritten constantly
+rl_runs/scenarios/
+rl_runs/logs/

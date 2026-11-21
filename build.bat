@@ -1,30 +1,5 @@
 @echo off
-REM === CMake Build & Run Script ===
-
-REM 1. Remove existing build directory if it exists
-if exist build (
-    rd /s /q build
-)
-
-del /Q *.exe
-del /Q *.pdb
-
-REM 2. Create build directory
-mkdir build
-cd build
-
-REM 3. Configure the project with CMake
-cmake ..
-
-REM 4. Build the project (use Debug or Release as needed)
-cmake --build . --config Debug
-
-REM 5. Run the executable (adjust the target name if different)
-echo.
-echo ======= Running program =======
-echo.
-
-cd ..
-
-
-
+REM Release build of MppiCpp.exe; CMakeLists.txt writes it into this folder.
+REM Use Release for every run (Debug is ~20x slower).
+if not exist build\CMakeCache.txt cmake -S . -B build
+cmake --build build --config Release

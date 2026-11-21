@@ -128,7 +128,9 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
         (float)vehicle_width, (float)vehicle_length, (float)safety_margin_rate,
         influence_radius, cbf_weight, decay_rate,
         obstacle_costmap_data.empty() ? nullptr : obstacle_costmap_data.data(),
-        obs_rows, obs_cols, obs_res, obs_x_min, obs_y_min, obstacle_costmap_weight
+        obs_rows, obs_cols, obs_res, obs_x_min, obs_y_min, obstacle_costmap_weight,
+        roughness_data.empty() ? nullptr : roughness_data.data(),
+        rough_rows, rough_cols, rough_res, rough_x_min, rough_y_min, roughness_weight
     );
 
     t_gpu += ms_since(t_phase); t_phase = Clock::now();
@@ -292,9 +294,11 @@ void MPPIController::set_vehicle_footprint(double width, double length, double s
     if (safety_margin > 0.0) safety_margin_rate = safety_margin;
 }
 
+// A valid grid is kept even at weight 0, so set_layer_weights() can switch it on later;
+// the kernel skips the term while the weight is 0.
 void MPPIController::set_obstacle_costmap(const std::vector<float>& data, int rows, int cols,
                                           float resolution, float x_min, float y_min, float weight) {
-    if ((int)data.size() != rows * cols || rows <= 0 || cols <= 0 || weight <= 0.0f) {
+    if ((int)data.size() != rows * cols || rows <= 0 || cols <= 0) {
         obstacle_costmap_data.clear();
         obs_rows = obs_cols = 0;
         obstacle_costmap_weight = 0.0f;
@@ -306,7 +310,51 @@ void MPPIController::set_obstacle_costmap(const std::vector<float>& data, int ro
     obs_res                = resolution;
     obs_x_min              = x_min;
     obs_y_min              = y_min;
-    obstacle_costmap_weight = weight;
+    obstacle_costmap_weight = weight > 0.0f ? weight : 0.0f;
+}
+
+void MPPIController::set_roughness_map(const std::vector<float>& data, int rows, int cols,
+                                       float resolution, float x_min, float y_min, float weight) {
+    if ((int)data.size() != rows * cols || rows <= 0 || cols <= 0) {
+        roughness_data.clear();
+        rough_rows = rough_cols = 0;
+        roughness_weight = 0.0f;
+        return;
+    }
+    roughness_data   = data;
+    rough_rows       = rows;
+    rough_cols       = cols;
+    rough_res        = resolution;
+    rough_x_min      = x_min;
+    rough_y_min      = y_min;
+    roughness_weight = weight > 0.0f ? weight : 0.0f;
+}
+
+void MPPIController::set_layer_weights(float obstacle_weight, float rough_weight) {
+    obstacle_costmap_weight = obstacle_weight > 0.0f ? obstacle_weight : 0.0f;
+    roughness_weight        = rough_weight > 0.0f ? rough_weight : 0.0f;
+}
+
+void MPPIController::set_obstacles(const std::vector<Obstacle>& obs) {
+    obstacles = obs;
+}
+
+void MPPIController::set_ref_path(const MatrixXd& path) {
+    ref_path = path;
+}
+
+void MPPIController::reset() {
+    u_prev.setZero();
+    prev_waypoints_idx = 0;
+    generator.seed();
+    std_normal_dist.reset();
+}
+
+void MPPIController::reset(unsigned int noise_seed) {
+    u_prev.setZero();
+    prev_waypoints_idx = 0;
+    generator.seed(noise_seed);
+    std_normal_dist.reset();
 }
 
 MatrixXd MPPIController::_moving_average_filter(const MatrixXd& xx, int window_size) const {

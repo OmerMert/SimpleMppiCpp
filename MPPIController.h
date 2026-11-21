@@ -41,7 +41,9 @@ extern "C" void launch_mppi_gpu(
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
     const float* h_obstacle_costmap, int obs_rows, int obs_cols,
-    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight
+    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
+    const float* h_roughness, int rough_rows, int rough_cols,
+    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight
 );
 
 class MPPIController {
@@ -72,7 +74,7 @@ public:
     Vector4d _get_nearest_waypoint(double x, double y, bool update_prev_idx = false);
 
     // Vehicle body box used by the collision check and the CBF. Read from config.json
-    // VEHICLE_FOOTPRINT, so this MPPI and every competitor wrapper drive the same car.
+    // VEHICLE_FOOTPRINT.
     void set_vehicle_footprint(double width, double length, double safety_margin);
 
     // Obstacle costmap: a soft cost added on top of the analytic CBF, which it does not
@@ -80,6 +82,26 @@ public:
     // this uncalled, or passing weight <= 0, disables the term.
     void set_obstacle_costmap(const std::vector<float>& data, int rows, int cols,
                               float resolution, float x_min, float y_min, float weight);
+
+    // Terrain roughness layer, a soft cost scaled by v^2 so the car slows down on rough
+    // ground instead of steering around it (Log/12). Weight <= 0 disables the term; the
+    // grid is kept so a later set_layer_weights() can switch it on.
+    void set_roughness_map(const std::vector<float>& data, int rows, int cols,
+                           float resolution, float x_min, float y_min, float weight);
+
+    // Cost-layer weights chosen at run time (RL). Only the soft layers change; the hard
+    // collision check stays on whatever the weights are.
+    void set_layer_weights(float obstacle_weight, float roughness_weight);
+
+    // New scenario: obstacle circles for the CBF / collision check, and the reference path.
+    void set_obstacles(const std::vector<Obstacle>& obs);
+    void set_ref_path(const MatrixXd& path);
+
+    // Forget the previous plan and the waypoint index (start of a new episode) and restart
+    // the noise stream, so an episode no longer depends on the ones before it in the same
+    // process. Without a seed the stream starts where a fresh process starts.
+    void reset();
+    void reset(unsigned int noise_seed);
 private:
 
     int dim_x = 4; // dimension of system state vector
@@ -97,8 +119,7 @@ private:
     Vector4d terminal_cost_weight;
     std::vector<Obstacle> obstacles;
     // Vehicle body box (etk800). These defaults are only a fallback; main.cpp overwrites
-    // them from config.json VEHICLE_FOOTPRINT via set_vehicle_footprint(), which is also
-    // what the competitor wrappers read, so every controller collides with the same car.
+    // them from config.json VEHICLE_FOOTPRINT via set_vehicle_footprint().
     double vehicle_width = 1.9;
     double vehicle_length = 4.5;
     double safety_margin_rate = 1.0;
@@ -119,6 +140,12 @@ private:
     int   obs_rows = 0, obs_cols = 0;
     float obs_res = 1.0f, obs_x_min = 0.0f, obs_y_min = 0.0f;
     float obstacle_costmap_weight = 0.0f;
+
+    // Roughness layer; empty or weight 0 means disabled
+    std::vector<float> roughness_data;
+    int   rough_rows = 0, rough_cols = 0;
+    float rough_res = 1.0f, rough_x_min = 0.0f, rough_y_min = 0.0f;
+    float roughness_weight = 0.0f;
 
     // Reference path
     MatrixXd ref_path; // N x 4 [x, y, yaw, v]

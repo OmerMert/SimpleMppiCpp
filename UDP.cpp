@@ -77,6 +77,56 @@ bool receiveStatePacket(SOCKET sock, StatePacket& outPkt, int timeout_ms) {
     return true;
 }
 
+bool receiveIncoming(SOCKET sock, IncomingPacket& out, int timeout_ms) {
+    DWORD tv = (DWORD)(timeout_ms > 0 ? timeout_ms : 0);
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+
+    char buf[512];
+    sockaddr_in srcAddr;
+    int srcLen = sizeof(srcAddr);
+    int n = recvfrom(sock, buf, sizeof(buf), 0, (SOCKADDR*)&srcAddr, &srcLen);
+    if (n == SOCKET_ERROR) {
+        int err = WSAGetLastError();
+        if (err != WSAETIMEDOUT) {
+            std::cerr << "[WARN] recvfrom error: " << err << std::endl;
+        }
+        return false;
+    }
+
+    out = IncomingPacket{};
+    if (n == (int)sizeof(StatePacket)) {
+        std::memcpy(&out.state, buf, sizeof(StatePacket));
+        out.kind = IncomingPacket::STATE;
+        return true;
+    }
+    if (n == (int)sizeof(StateWeightsPacket)) {
+        StateWeightsPacket p;
+        std::memcpy(&p, buf, sizeof(p));
+        out.state.time  = p.time;
+        out.state.x     = p.x;
+        out.state.y     = p.y;
+        out.state.yaw   = p.yaw;
+        out.state.v     = p.v;
+        out.state.valid = p.valid;
+        out.n_weights   = p.n_weights < 0 ? 0 : (p.n_weights > 4 ? 4 : p.n_weights);
+        for (int i = 0; i < out.n_weights; ++i) out.w[i] = p.w[i];
+        out.kind = IncomingPacket::STATE;
+        return true;
+    }
+    if (n == (int)sizeof(ResetPacket)) {
+        ResetPacket p;
+        std::memcpy(&p, buf, sizeof(p));
+        if (p.magic == RESET_MAGIC) {
+            std::memcpy(out.scenario_dir, p.scenario_dir, sizeof(out.scenario_dir));
+            out.scenario_dir[sizeof(out.scenario_dir) - 1] = '\0';
+            out.kind = IncomingPacket::RESET;
+            return true;
+        }
+    }
+    std::cerr << "[WARN] Unexpected packet size: " << n << std::endl;
+    return false;
+}
+
 void cleanupUDPSender(SOCKET sock) {
     closesocket(sock);
     WSACleanup();

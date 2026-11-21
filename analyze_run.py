@@ -4,6 +4,7 @@ analyze_run.py - Analyze a BeamNG-MPPI run (run_log.csv vs the reference path).
 Answers: does it follow the path? where/how much does it deviate? why?
 (correlates cross-track error with path curvature, speed, steering command)
 """
+import glob
 import sys
 import os
 import numpy as np
@@ -11,9 +12,17 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-# Which run log to analyze (default run_log_cpp.csv; pass e.g. run_log_python.csv).
-LOG_FILE = sys.argv[1] if len(sys.argv) > 1 else os.path.join("runs", "run_log_cpp.csv")
-OUT_PNG = os.path.splitext(os.path.basename(LOG_FILE))[0] + "_analysis.png"
+# Which run log to analyze: the one given, else the newest BeamNG run in runs/beamng_rl/.
+# The figure is written next to the log.
+if len(sys.argv) > 1:
+    LOG_FILE = sys.argv[1]
+else:
+    _logs = glob.glob(os.path.join("runs", "beamng_rl", "*", "run_log_cpp*.csv"))
+    if not _logs:
+        sys.exit("No run log found in runs/beamng_rl/; pass one: python analyze_run.py <run_log.csv>")
+    LOG_FILE = max(_logs, key=os.path.getmtime)
+    print(f"Analyzing the newest run: {LOG_FILE}")
+OUT_PNG = os.path.splitext(LOG_FILE)[0] + "_analysis.png"
 
 # ---- load ----
 path = np.loadtxt("data/ovalpath.csv", delimiter=",", skiprows=1)  # x,y,yaw,ref_v

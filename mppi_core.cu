@@ -45,7 +45,7 @@ __device__ void update_state_gpu(
 }
 
 // Costmap grid lookup: samples a grid at a world point (nearest cell).
-// Used by the additive obstacle costmap. Outside the map -> 0.
+// Used by the obstacle and roughness layers. Outside the map -> 0.
 __device__ float sample_grid(
     float x, float y,
     const float* grid, int rows, int cols,
@@ -186,7 +186,9 @@ __global__ void mppi_rollout_kernel(
     float vehicle_w, float vehicle_l,
     float influence_radius, float cbf_weight, float decay_rate,
     const float* obstacle_costmap, int obs_rows, int obs_cols,
-    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight
+    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
+    const float* roughness, int rough_rows, int rough_cols,
+    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight
 ) {
 
     int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -277,6 +279,16 @@ __global__ void mppi_rollout_kernel(
             stage_cost += obstacle_costmap_weight * obs_cost;
         }
 
+        // Terrain roughness layer, a soft cost scaled by v^2 (ported from the offroad
+        // branch, Log/12). A static w*roughness term cannot compete with the x/y tracking
+        // weight, so the car would barely move sideways; with v^2 it slows down instead:
+        //     v_rough ~= v_ref * w_v / (w_v + roughness_weight * roughness)
+        if (roughness_weight > 0.0f) {
+            float rough = sample_grid(x, y, roughness, rough_rows, rough_cols,
+                                      rough_res, rough_x_min, rough_y_min);
+            stage_cost += roughness_weight * rough * v * v;
+        }
+
 
         float control_cost = 0.0f;
         if (!is_exploration) {
@@ -330,11 +342,14 @@ extern "C" void launch_mppi_gpu(
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
     const float* h_obstacle_costmap, int obs_rows, int obs_cols,
-    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight
+    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
+    const float* h_roughness, int rough_rows, int rough_cols,
+    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight
 ) {
     float *d_state, *d_u, *d_noise, *d_path, *d_costs;
     Obstacle *d_obs;
     float *d_obs_costmap = nullptr;
+    float *d_rough = nullptr;
 
     cudaMalloc(&d_state, 4 * sizeof(float));
     cudaMalloc(&d_u, T * 2 * sizeof(float));
@@ -357,6 +372,14 @@ extern "C" void launch_mppi_gpu(
         cudaMemcpy(d_obs_costmap, h_obstacle_costmap, obs_cells * sizeof(float), cudaMemcpyHostToDevice);
     }
 
+    // Roughness grid: optional soft layer.
+    const int rough_cells = rough_rows * rough_cols;
+    const bool use_roughness = (h_roughness != nullptr && rough_cells > 0 && roughness_weight > 0.0f);
+    if (use_roughness) {
+        cudaMalloc(&d_rough, rough_cells * sizeof(float));
+        cudaMemcpy(d_rough, h_roughness, rough_cells * sizeof(float), cudaMemcpyHostToDevice);
+    }
+
     int threadsPerBlock = mppi_block_size();
     int blocksPerGrid = (K + threadsPerBlock - 1) / threadsPerBlock;
     
@@ -375,7 +398,10 @@ extern "C" void launch_mppi_gpu(
         influence_radius_param, cbf_weight_param, decay_rate_param,
         d_obs_costmap, obs_rows, obs_cols,
         obs_res, obs_x_min, obs_y_min,
-        use_obstacle_costmap ? obstacle_costmap_weight : 0.0f
+        use_obstacle_costmap ? obstacle_costmap_weight : 0.0f,
+        d_rough, rough_rows, rough_cols,
+        rough_res, rough_x_min, rough_y_min,
+        use_roughness ? roughness_weight : 0.0f
     );
 
 
@@ -386,4 +412,5 @@ extern "C" void launch_mppi_gpu(
     cudaFree(d_state); cudaFree(d_u); cudaFree(d_noise);
     cudaFree(d_path); cudaFree(d_costs); cudaFree(d_obs);
     if (d_obs_costmap) cudaFree(d_obs_costmap);
+    if (d_rough) cudaFree(d_rough);
 }

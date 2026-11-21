@@ -1,0 +1,15 @@
+{
+ "_format": "obstacles: [x, y, r]; roughness_zones: [x, y, R, A, wavelength]; metres, MPPI frame. Everything else in this folder is built from this file by make_beamng_scenario.py, which the bridge also runs on every start.",
+ "obstacles": [
+  [12.5, 31.763, 0.866],
+  [-29.913, 23.21, 1.038],
+  [22.802, 4.035, 0.807],
+  [-19.243, 2.782, 0.823],
+  [27.473, 13.834, 1.27]
+ ],
+ "roughness_zones": [
+  [6.4, -2.389, 14.728, 0.329, 8.871],
+  [20.475, 1.986, 14.298, 0.123, 11.817],
+  [25.708, 6.522, 7.258, 0.397, 6.391]
+ ]
+}

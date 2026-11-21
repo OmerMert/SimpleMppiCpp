@@ -1,26 +1,22 @@
 """
-roughness.py - Ortak engebe (offroad) modeli.
+roughness.py - Engebe bolgelerinden BeamNG yukseklik alani.
 
-scenario.py "ROUGHNESS" -> engebe BOLGELERI (MPPI cercevesi, metre):
+data/beamng_rl/scenario.json "roughness_zones" (MPPI cercevesi, metre):
     [x, y, radius, amplitude, wavelength]
       x, y       : bolge merkezi
       radius     : etki yaricapi (bu yaricapta engebe 0'a yumusar - kenarda duvar OLMAZ)
       amplitude  : tumsek yuksekligi [m]
       wavelength : tumsek dalga boyu [m]
 
-Tek kaynaktan IKI turev uretilir:
-  1) terrain_height(x, y)     -> BeamNG icin GERCEK yukseklik alani (import_heightmap)
-  2) roughness_severity(x, y) -> MPPI icin YUMUSAK maliyet (purufsuz rotayi tercih et)
-
-Bu modul generate_costmaps.py (grid + onizleme) ve beamng_bridge.py (heightmap)
-tarafindan ortak kullanilir - engellerdeki (obstacles.py) tek-kaynak felsefesiyle ayni.
-Bolgelerin kendisi artik config.json'da degil, scenario.py ROUGHNESS'te.
+terrain_height(x, y) -> BeamNG icin GERCEK yukseklik alani (beamng_bridge.py, import_heightmap).
+MPPI'nin engebe katmani ayni bolgelerden rl_scenarios.py'de uretilir (kappa / kappa_ref);
+_window ikisinde ortak.
 """
 import math
 
 
 def load_roughness_zones(raw_list):
-    """scenario.py ROUGHNESS (ham liste) -> [(x, y, R, amp, wl), ...]."""
+    """roughness_zones (ham liste) -> [(x, y, R, amp, wl), ...]."""
     zones = []
     for z in raw_list:
         if len(z) >= 5:
@@ -54,17 +50,3 @@ def terrain_height(x, y, zones):
                             math.sin(2.0 * math.pi * y / wl))
             z += amp * w * ripple
     return z
-
-
-def roughness_severity(x, y, zones):
-    """MPPI (x, y) noktasindaki purefsuzluk siddeti [>=0] - yumusak maliyet icin.
-
-    Siddet = pencere * amplitude / wavelength  (egim proxy'si: yuksek+sik tumsek = kotu).
-    Ust uste binen bolgelerde en kotusu (max) alinir. Disarida 0.
-    """
-    s = 0.0
-    for (cx, cy, R, amp, wl) in zones:
-        d = math.hypot(x - cx, y - cy)
-        if d < R:
-            s = max(s, _window(d, R) * amp / wl)
-    return s

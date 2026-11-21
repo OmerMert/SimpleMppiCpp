@@ -34,7 +34,39 @@ struct StatePacket {
     int32_t valid;       // 0 = not ready yet, 1 = usable
 };
 
+// Python -> C++ (state plus cost-layer weights, sent by the RL environment)
+// Python struct format: "dddddii4d" = 80 bytes. A plain StatePacket keeps the current
+// weights, so the bridge's 44-byte packets behave exactly as before.
+struct StateWeightsPacket {
+    double time;
+    double x;
+    double y;
+    double yaw;
+    double v;
+    int32_t valid;
+    int32_t n_weights;   // how many entries of w are meaningful
+    double w[4];         // [obstacle layer, roughness layer, unused, unused]
+};
+
+// Python -> C++ (load a new scenario and restart the controller, server mode only)
+// Python struct format: "ii256s" = 264 bytes. Answered with a ControlPacket, reset = 2.
+constexpr int32_t RESET_MAGIC = 0x31545352;   // "RST1"
+struct ResetPacket {
+    int32_t magic;
+    int32_t pad;
+    char scenario_dir[256];   // NUL-terminated; holds scenario.json
+};
+
 #pragma pack(pop)
+
+// One received datagram, sorted by kind. Packets are told apart by size (44 / 80 / 264).
+struct IncomingPacket {
+    enum Kind { NONE, STATE, RESET } kind = NONE;
+    StatePacket state{};
+    int n_weights = 0;            // > 0 only for a StateWeightsPacket
+    double w[4] = {0.0, 0.0, 0.0, 0.0};
+    char scenario_dir[256] = {0};
+};
 
 // ---- Functions ----
 
@@ -49,6 +81,10 @@ void sendControlPacket(SOCKET sock, const sockaddr_in& destAddr,
 // Blocking wait for StatePacket. timeout_ms=0 -> wait indefinitely.
 // Returns: true = packet received, false = timeout
 bool receiveStatePacket(SOCKET sock, StatePacket& outPkt, int timeout_ms);
+
+// Waits for a StatePacket, StateWeightsPacket or ResetPacket. timeout_ms=0 -> wait
+// indefinitely. Returns false on timeout or on a packet of unknown size.
+bool receiveIncoming(SOCKET sock, IncomingPacket& out, int timeout_ms);
 
 void cleanupUDPSender(SOCKET sock);
 
