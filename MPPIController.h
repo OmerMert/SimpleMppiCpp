@@ -37,7 +37,7 @@ extern "C" void launch_mppi_gpu(
     float w_x, float w_y, float w_yaw, float w_v,
     float term_w_x, float term_w_y, float term_w_yaw, float term_w_v,
     float param_gamma, float inv_sigma_steer, float inv_sigma_accel,
-        float max_steer, float max_accel, float wheelbase,
+        float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
     const float* h_obstacle_costmap, int obs_rows, int obs_cols,
@@ -76,6 +76,9 @@ public:
     // Vehicle body box used by the collision check and the CBF. Read from config.json
     // VEHICLE_FOOTPRINT.
     void set_vehicle_footprint(double width, double length, double safety_margin);
+
+    // Lever arm [m] from the no-slip point (rear axle) to the state point; see ref_point_lr.
+    void set_ref_point_lr(double lr) { ref_point_lr = lr; }
 
     // Obstacle costmap: a soft cost added on top of the analytic CBF, which it does not
     // replace; the footprint and collision logic in mppi_core.cu is untouched. Leaving
@@ -127,6 +130,10 @@ private:
     // Vehicle parameters
     double dt;
     double L;
+    // Distance [m] from the no-slip point (rear axle) forward to the state point; the model
+    // then also moves the state point sideways by ref_point_lr * yaw_rate. 0 = rear-axle
+    // model. main.cpp sets it from config.json rear_axle_to_ref_point (Log/33).
+    double ref_point_lr = 0.0;
     double max_steer;
     double max_accel;
 

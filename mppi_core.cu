@@ -27,19 +27,27 @@ __device__ float normalize_angle_diff(float diff) {
     return diff;
 }
 
+// Kinematic bicycle whose state point sits ref_point_lr metres AHEAD of the no-slip point
+// (rear axle). That point is not carried along its heading: in a bend it also moves
+// sideways at lr * yaw_rate (rigid body), which is the CG-referenced kinematic bicycle
+// (Kong et al. 2015) written with the longitudinal speed v. lr = 0 is the plain rear-axle
+// model, term for term. BeamNG's reported position is 1.58 m ahead of the etk800's no-slip
+// point (Log/33); without this term the model put the car ~0.35 m (1 s) outside of where it
+// really goes in bends.
 __device__ void update_state_gpu(
-    float* x, float* y, float* yaw, float* v, 
+    float* x, float* y, float* yaw, float* v,
     float steer, float accel, float dt,
-    float wheelbase
+    float wheelbase, float ref_point_lr
 ) {
     float current_x = *x;
     float current_y = *y;
     float current_yaw = *yaw;
     float current_v = *v;
+    float yaw_rate = current_v / wheelbase * tanf(steer);
 
-    *x = current_x + current_v * cosf(current_yaw) * dt;
-    *y = current_y + current_v * sinf(current_yaw) * dt;
-    *yaw = current_yaw + current_v / wheelbase * tanf(steer) * dt;
+    *x = current_x + current_v * cosf(current_yaw) * dt - ref_point_lr * yaw_rate * sinf(current_yaw) * dt;
+    *y = current_y + current_v * sinf(current_yaw) * dt + ref_point_lr * yaw_rate * cosf(current_yaw) * dt;
+    *yaw = current_yaw + yaw_rate * dt;
     *v = current_v + accel * dt;
 
 }
@@ -182,7 +190,7 @@ __global__ void mppi_rollout_kernel(
     float param_gamma,
     float inv_sigma_steer, // 1.0 / Sigma[0,0]
     float inv_sigma_accel,  // 1.0 / Sigma[1,1]
-    float max_steer, float max_accel, float wheelbase,
+    float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w, float vehicle_l,
     float influence_radius, float cbf_weight, float decay_rate,
     const float* obstacle_costmap, int obs_rows, int obs_cols,
@@ -236,7 +244,7 @@ __global__ void mppi_rollout_kernel(
         if(accel < -max_accel) accel = -max_accel;
 
         // (_F)
-        update_state_gpu(&x, &y, &yaw, &v, steer, accel, dt, wheelbase);
+        update_state_gpu(&x, &y, &yaw, &v, steer, accel, dt, wheelbase, ref_point_lr);
 
         // Stage Cost (_c): search while tracking waypoint index along the horizon
         float rx, ry, ryaw, rv;
@@ -338,7 +346,7 @@ extern "C" void launch_mppi_gpu(
     float w_x, float w_y, float w_yaw, float w_v,
     float term_w_x, float term_w_y, float term_w_yaw, float term_w_v,
     float param_gamma, float inv_sigma_steer, float inv_sigma_accel,
-    float max_steer, float max_accel, float wheelbase,
+    float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
     const float* h_obstacle_costmap, int obs_rows, int obs_cols,
@@ -393,7 +401,7 @@ extern "C" void launch_mppi_gpu(
         w_x, w_y, w_yaw, w_v,
         term_w_x, term_w_y, term_w_yaw, term_w_v,
         param_gamma, inv_sigma_steer, inv_sigma_accel,
-        max_steer, max_accel, wheelbase,
+        max_steer, max_accel, wheelbase, ref_point_lr,
         final_w, final_l,
         influence_radius_param, cbf_weight_param, decay_rate_param,
         d_obs_costmap, obs_rows, obs_cols,

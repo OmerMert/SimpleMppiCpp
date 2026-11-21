@@ -5,9 +5,10 @@
         "_after_editing": "The obstacle and roughness layout lives in OBSTACLES_FILE (data/beamng_rl/scenario.json), edited by hand. make_beamng_scenario.py rebuilds OBSTACLE_COSTMAP_FILE and ROUGHNESS_FILE from it, and beamng_bridge.py runs it on every start, so editing scenario.json is enough (Log/26). The TOK 2026 paper used scenario.py + generate_costmaps.py instead; that setup is commit 8d726bb.",
         "delta_t": "Control period [s] the MPPI model assumes. The bridge's paused step mode advances BeamNG exactly 0.05 s per control; the default realtime mode loops every ~40 ms (Log/26).",
         "wheel_base": "Effective wheelbase L [m] of the kinematic bicycle model. This is a SYSTEM-ID fit (see _calibration_info), NOT the physical etk800 wheelbase (~2.82 m). Only the yaw gain G = (v/L)*tan(steer) is identifiable; L alone is a gauge.",
+        "rear_axle_to_ref_point": "Distance [m] from the car's no-slip point (rear axle) forward to the point the state refers to (BeamNG state pos). In a bend that point also moves sideways at this lever arm times the yaw rate; the MPPI model (mppi_core.cu) and the RL env plant both include it (CG-referenced kinematic bicycle, Kong et al. 2015). 1.58 = measured from BeamNG logs, v_lat = 1.58 * omega, corr 1.00; without it the model put the car ~0.35 m (1 s ahead) outside of where it really goes in bends and the 2 s horizon hit an inside-of-bend obstacle (Log/33). 0 = the old rear-axle model.",
         "max_steer_abs": "Steering command limit [rad]. Also used by the bridge as the full-lock scale: BeamNG steering = -steer_rad / max_steer_abs.",
         "max_accel_abs": "Acceleration command limit [m/s^2]. Also the braking magnitude sent once the path is completed.",
-        "horizon_step_T": "Prediction horizon in steps. 20 x delta_t = 1.0 s lookahead.",
+        "horizon_step_T": "Prediction horizon in steps. 40 x delta_t = 2.0 s lookahead. The earlier 20 (1 s) stopped in front of obstacles that needed only a small escape (14 of 100 RL test scenarios); 40 passes 10 of them (Log/30-32). 40 is only safe with the steep CBF below: with the old flat barrier it shaved obstacles to a few mm (Log/31).",
         "number_of_samples_K": "Number of sampled control sequences rolled out on the GPU each step.",
         "param_exploration": "Fraction of samples drawn as PURE noise instead of (previous plan + noise). 0 = all exploitation.",
         "param_lambda": "MPPI temperature. Lower = greedier (weights concentrate on the best samples).",
@@ -16,7 +17,7 @@
         "stage_cost_weight": "Per-step tracking weights [x, y, yaw, v]. The strong x/y weight keeps the car on the reference path.",
         "terminal_cost_weight": "Same weights applied once at the end of the horizon.",
         "OBSTACLES_FILE": "The scenario master (Log/26): a JSON object with 'obstacles' ([x, y, r] circles) and 'roughness_zones' ([x, y, R, A, wavelength]), metres, MPPI frame, edited by hand. The C++ CBF and hard collision check avoid exactly its obstacles (a plain [[x, y, r], ...] array is read too); the bridge spawns them in BeamNG and builds the heightmap from its zones; make_beamng_scenario.py rasterizes both layers from it.",
-        "CBF_PARAMETERS": "Control Barrier Function (obstacles) in mppi_core.cu: the exact, footprint- and yaw-aware avoidance. The obstacle layer (OBSTACLE_COSTMAP_FILE) is a separate, supplementary cost. influence_radius: distance [m] from the obstacle SURFACE where the soft barrier starts - in practice the clearance the car keeps. cbf_weight: barrier strength. decay_rate: cost = cbf_weight * exp(-decay_rate * h). Inside the obstacle the cost is 1e9 (collision).",
+        "CBF_PARAMETERS": "Control Barrier Function (obstacles) in mppi_core.cu: the exact, footprint- and yaw-aware avoidance. The obstacle layer (OBSTACLE_COSTMAP_FILE) is a separate, supplementary cost. influence_radius: distance [m] from the obstacle SURFACE where the soft barrier starts - in practice the clearance the car keeps. cbf_weight: barrier strength. decay_rate: cost = cbf_weight * exp(-decay_rate * h). Inside the obstacle the cost is 1e9 (collision). 200 / 20 makes the barrier steep (per step 3.7 at the band edge, 27 at 0.1 m, 74 at 0.05 m, 200 at contact) so the 2 s horizon cannot trade the margin for tracking; the old 10 / 2 was nearly flat (6.7 -> 10) and the margin only came from the short horizon (Log/31-32).",
         "OBSTACLE_COSTMAP_FILE": "RL obstacle layer, built by make_beamng_scenario.py from OBSTACLES_FILE (rl_scenarios.py: 1 inside an obstacle, exp(-2 h) out to 2.5 m from its surface, 0 beyond). Added to the MPPI stage cost ON TOP of the CBF; it does not replace it.",
         "OBSTACLE_COSTMAP_WEIGHT": "Weight of the obstacle layer: stage_cost += weight * layer(x, y) at the vehicle centre. 100 = best constant of the RL weight grid (Log/23-24); it barely matters there (10 -> 300 changes the return < 0.5) because the CBF does the avoidance. 0 disables it. Do NOT raise it to 'fix' avoidance (Log/08, Log/09).",
         "ROUGHNESS_FILE": "RL roughness layer, built by make_beamng_scenario.py from the roughness_zones in OBSTACLES_FILE: rho = kappa / kappa_ref with kappa = (A/2) (2 pi / wavelength)^2 * window, so the ripple's peak vertical acceleration is a_z = kappa v^2; rho = 1 for A = 0.25 m, wavelength 10 m (rl_scenarios.py).",
@@ -29,9 +30,10 @@
     },
     "delta_t": 0.05,
     "wheel_base": 2.82,
+    "rear_axle_to_ref_point": 1.58,
     "max_steer_abs": 0.534,
     "max_accel_abs": 2.5,
-    "horizon_step_T": 20,
+    "horizon_step_T": 40,
     "number_of_samples_K": 1000,
     "param_exploration": 0,
     "param_lambda": 100,
@@ -61,8 +63,8 @@
     "OBSTACLES_FILE": "data/beamng_rl/scenario.json",
     "CBF_PARAMETERS": {
         "influence_radius": 0.2,
-        "cbf_weight": 10,
-        "decay_rate": 2
+        "cbf_weight": 200,
+        "decay_rate": 20
     },
     "VEHICLE_FOOTPRINT": {
         "width": 1.9,

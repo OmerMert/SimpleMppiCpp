@@ -420,6 +420,26 @@ def main():
         print(f"         yaw offset = {math.degrees(YAW_OFFSET):+.2f} deg")
         print(f"         pos rotation = {math.degrees(pos_rotation):+.2f} deg")
 
+        # Footprint check (Log/33): the MPPI centres its VEHICLE_FOOTPRINT box on the
+        # reported position (s0["pos"]). Where is the real body centre relative to it?
+        try:
+            bb = vehicle.get_bbox()
+            mid = lambda a, b: ((bb[a][0] + bb[b][0]) / 2, (bb[a][1] + bb[b][1]) / 2)
+            front = mid("front_bottom_left", "front_bottom_right")
+            rear = mid("rear_bottom_left", "rear_bottom_right")
+            left = mid("front_bottom_left", "rear_bottom_left")
+            right = mid("front_bottom_right", "rear_bottom_right")
+            length = math.hypot(front[0] - rear[0], front[1] - rear[1])
+            width = math.hypot(left[0] - right[0], left[1] - right[1])
+            cx, cy = (front[0] + rear[0]) / 2 - x0_world, (front[1] + rear[1]) / 2 - y0_world
+            ahead = (cx * (front[0] - rear[0]) + cy * (front[1] - rear[1])) / length
+            side = (cx * (left[0] - right[0]) + cy * (left[1] - right[1])) / width
+            print(f"[Bridge] Body bounding box {length:.2f} x {width:.2f} m; its centre is "
+                  f"{ahead:+.2f} m ahead and {side:+.2f} m toward the bbox 'left' side of the "
+                  f"reported position (the MPPI box is centred on that position)")
+        except Exception as e:                    # diagnostic only, never fatal
+            print(f"[Bridge] Body bounding box check skipped: {e}")
+
         def world_to_mppi(wx, wy, wyaw):
             dx = wx - x0_world
             dy = wy - y0_world

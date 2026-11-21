@@ -124,7 +124,7 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
         (float)terminal_cost_weight[0], (float)terminal_cost_weight[1], (float)terminal_cost_weight[2], (float)terminal_cost_weight[3],
 
         param_gamma, inv_sigma_steer, inv_sigma_accel,
-        (float)max_steer, (float)max_accel, (float)L,
+        (float)max_steer, (float)max_accel, (float)L, (float)ref_point_lr,
         (float)vehicle_width, (float)vehicle_length, (float)safety_margin_rate,
         influence_radius, cbf_weight, decay_rate,
         obstacle_costmap_data.empty() ? nullptr : obstacle_costmap_data.data(),
@@ -202,10 +202,13 @@ State MPPIController::_F(const State& x_t, const Control& v_t) const {
     double x = x_t[0], y = x_t[1], yaw = x_t[2], v = x_t[3];
     double steer = v_t[0], accel = v_t[1];
 
+    // Same model as update_state_gpu in mppi_core.cu (state point ref_point_lr ahead of
+    // the rear axle, so it also moves sideways in a bend).
+    const double yaw_rate = v / L * std::tan(steer);
     State x_t_plus_1;
-    x_t_plus_1[0] = x + v * std::cos(yaw) * dt;
-    x_t_plus_1[1] = y + v * std::sin(yaw) * dt;
-    x_t_plus_1[2] = yaw + v / L * std::tan(steer) * dt;
+    x_t_plus_1[0] = x + v * std::cos(yaw) * dt - ref_point_lr * yaw_rate * std::sin(yaw) * dt;
+    x_t_plus_1[1] = y + v * std::sin(yaw) * dt + ref_point_lr * yaw_rate * std::cos(yaw) * dt;
+    x_t_plus_1[2] = yaw + yaw_rate * dt;
     x_t_plus_1[3] = v + accel * dt;
     return x_t_plus_1;
 }

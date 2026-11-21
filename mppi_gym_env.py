@@ -103,11 +103,17 @@ def weights_to_action(w_obs, w_rough, mode="absolute"):
 
 
 class Plant:
-    """Kinematic bicycle with optional model mismatch (drawn once per episode)."""
+    """Kinematic bicycle with optional model mismatch (drawn once per episode).
+
+    Same model as the MPPI (mppi_core.cu update_state_gpu): the state point sits lr metres
+    ahead of the no-slip point, so in a bend it also moves sideways at lr * yaw_rate
+    (config rear_axle_to_ref_point; 0 = rear-axle model; Log/33).
+    """
 
     def __init__(self, cfg, rng, randomize):
         self.dt = float(cfg["delta_t"])
         self.L = float(cfg["wheel_base"])
+        self.lr = float(cfg.get("rear_axle_to_ref_point", 0.0))
         self.max_steer = float(cfg["max_steer_abs"])
         self.max_accel = float(cfg["max_accel_abs"])
         if randomize:
@@ -140,8 +146,8 @@ class Plant:
         yaw_rate = v / self.L * math.tan(delta)
         if self.yaw_noise:
             yaw_rate += self.rng.normal(0.0, self.yaw_noise)
-        x += v * math.cos(yaw) * self.dt
-        y += v * math.sin(yaw) * self.dt
+        x += v * math.cos(yaw) * self.dt - self.lr * yaw_rate * math.sin(yaw) * self.dt
+        y += v * math.sin(yaw) * self.dt + self.lr * yaw_rate * math.cos(yaw) * self.dt
         yaw += yaw_rate * self.dt
         v = max(0.0, v + self.accel * self.dt)
         return (x, y, yaw, v)

@@ -17,6 +17,7 @@ using json = nlohmann::json;
 // ---- Configuration (loaded from config.json) ----
 double delta_t;
 double wheel_base;
+double ref_point_lr;     // config rear_axle_to_ref_point; 0 = rear-axle model (Log/33)
 double max_steer_abs;
 double max_accel_abs;
 int    horizon_step_T;
@@ -86,6 +87,7 @@ void ReadConfig() {
 
     delta_t             = cfg["delta_t"];
     wheel_base          = cfg["wheel_base"];
+    ref_point_lr        = cfg.value("rear_axle_to_ref_point", 0.0);
     max_steer_abs       = cfg["max_steer_abs"];
     max_accel_abs       = cfg["max_accel_abs"];
     horizon_step_T      = cfg["horizon_step_T"];
@@ -461,6 +463,7 @@ int main(int argc, char* argv[]) {
         config_obstacles, influence_radius, cbf_weight, decay_rate
     );
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
+    mppi.set_ref_point_lr(ref_point_lr);
 
     // Grid bounds convention must match rl_scenarios.py exactly.
     const float grid_x_min = (float)(ref_path.col(0).minCoeff() - grid_margin);
@@ -501,7 +504,7 @@ int main(int argc, char* argv[]) {
 
     // Print the shared MPPI config so a fair comparison (same K/T/dt/L) is visible.
     std::cout << "[CONFIG] MPPI: K=" << number_of_samples_K << " T=" << horizon_step_T
-              << " dt=" << delta_t << " L=" << wheel_base
+              << " dt=" << delta_t << " L=" << wheel_base << " lr=" << ref_point_lr
               << " lambda=" << param_lambda << std::endl;
     std::cout << "[CONFIG] footprint: " << vehicle_width << " x " << vehicle_length
               << " m, safety_margin " << vehicle_safety_margin << std::endl;
