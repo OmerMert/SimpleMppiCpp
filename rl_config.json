@@ -1,0 +1,115 @@
+{
+    "_about": "Every RL setting in one file (Log/48, trimmed in Log/52): the task (timing, episode, action, reward, observation), the BeamNG setup, PPO, and the settings of train_beamng.py and eval_beamng.py (their command lines give only the run's name, the track and, in eval_beamng.py, the model and the rounds). rl_settings.py reads it; rl_task.py and beamng_rl_env.py take the task from it. Not here: the MPPI's own settings (config.json), the track itself (a track file in data/beamng_rl/tracks/, named by train.track) and the layout generator that writes track files (rl_scenarios.py). Every training saves a copy in its run folder (rl_runs/<name>/rl_config.json) with its train section set to the values it ran with, and eval_beamng.py evaluates a model with that copy. RL_CONFIG=<file> (environment variable) makes a script read another file. Keys starting with _ are comments; _comments at the end explains every key.",
+    "timing": {
+        "decision_steps": 10,
+        "settle_s": 0.6,
+        "grace_s": 1.0
+    },
+    "episode": {
+        "max_control_steps": 3000,
+        "stuck_window_steps": 60,
+        "stuck_progress_m": 0.5,
+        "stuck_after_s": 6.0,
+        "off_track_m": 3.0
+    },
+    "action": {
+        "base_w_obs": 100.0,
+        "base_w_rough": 1.0,
+        "span_decades": 1.0
+    },
+    "reward": {
+        "c_time": 1.0,
+        "c_rough": 100.0,
+        "c_near": 2.0,
+        "c_dev": 2.0,
+        "c_smooth": 0.1,
+        "near_margin_m": 0.25,
+        "dev_free_m": 0.5,
+        "r_finish": 20.0,
+        "r_fail": 30.0
+    },
+    "observation": {
+        "s_ahead_m": [0.0, 2.0, 4.0, 6.0, 8.0, 11.0, 14.0, 18.0],
+        "lateral_m": [-2.0, -1.0, 0.0, 1.0, 2.0],
+        "vib_scale": 0.5,
+        "rate_ema": 0.3
+    },
+    "beamng": {
+        "n_cars": 8,
+        "base_port": 5400,
+        "slots": [[2, 26], [54, 88], [84, 6], [-48, 10], [-102, 0], [-84, -80], [-2, -82], [56, -86]]
+    },
+    "ppo": {
+        "n_steps": 512,
+        "batch_size": 512,
+        "n_epochs": 10,
+        "learning_rate": 0.0002,
+        "gamma": 0.99,
+        "gae_lambda": 0.95,
+        "clip_range": 0.2,
+        "net_arch": [128, 128],
+        "log_std_init": -1.0,
+        "normalize_reward": true,
+        "checkpoints": 10,
+        "device": "cpu"
+    },
+    "train": {
+        "steps": 20000,
+        "track": "data/beamng_rl/tracks/train",
+        "round_s": 300.0,
+        "seed": 7,
+        "init_action": [0.0, 0.0],
+        "sde": false,
+        "sde_freq": 16,
+        "sde_log_std": -2.5,
+        "obs_hz": false
+    },
+    "eval": {
+        "track": "data/beamng_rl/tracks/test",
+        "repeats": 1
+    },
+    "_comments": {
+        "timing": {
+            "decision_steps": "Control steps per RL decision. Decision period = decision_steps x delta_t (config.json, 0.05 s) = 0.5 s.",
+            "settle_s": "After a restart the car drops ~0.5 m and settles this long [s] before it drives.",
+            "grace_s": "No roughness penalty this long [s] after a start (the gz2 filter settles)."
+        },
+        "episode": {
+            "max_control_steps": "Time limit in control steps (3000 x 0.05 s = 150 s); a clean lap takes ~1250.",
+            "stuck_window_steps": "Stuck = less than stuck_progress_m [m] of progress within this many control steps (60 = 3 s).",
+            "stuck_progress_m": "See stuck_window_steps.",
+            "stuck_after_s": "The stuck rule starts this many seconds into an episode: the car starts from rest.",
+            "off_track_m": "The episode fails when the lateral error exceeds this [m]."
+        },
+        "action": {
+            "base_w_obs": "Obstacle-layer weight at action 0, per unit of the layer's reference value (the value at an obstacle's surface): the best constant of the kinematic grid search (Log/23). The centre used is base_w_obs / rl_scenarios.LAYER_REFERENCE['obstacle'], so it follows the layer's scale; that reference is 1 on today's layer (Log/55).",
+            "base_w_rough": "Roughness-layer weight at action 0, per unit of the layer's reference value (the value inside the TOK paper's bump, A 0.25 m, wavelength 10 m); the centre used is base_w_rough / LAYER_REFERENCE['roughness'], 1 on today's layer (Log/55).",
+            "span_decades": "Weight = centre x 10^(span_decades x a), a in [-1, 1]. 1 gives w_obs 10..1000 and w_rough 0.1..10 on today's layer scale (Log/42)."
+        },
+        "reward": {
+            "c_time": "Per second of driving.",
+            "c_rough": "Roughness penalty c_rough x a_z^2 x dt, a_z = the vertical acceleration BeamNG measures. 100 = what every training since Log/42 used (until Log/52 written as 10 x train.comfort 10: 10 had been set for the kinematic model a_z = kappa v^2, ~3x the measured one, Log/41). It sets the trade-off between lap time and shaking, i.e. the goal PPO optimises; PPO does not choose it.",
+            "c_near": "Near-miss penalty per control step: c_near x max(0, near_margin_m - clearance).",
+            "c_dev": "Deviation penalty: c_dev x max(0, |lateral error| - dev_free_m)^2 x dt.",
+            "c_smooth": "Per decision: c_smooth x |a - a_prev|^2. The evaluations leave it out of the task return.",
+            "near_margin_m": "See c_near.",
+            "dev_free_m": "See c_dev.",
+            "r_finish": "Bonus for a finished lap.",
+            "r_fail": "Penalty for a collision, leaving the track or getting stuck."
+        },
+        "observation": {
+            "s_ahead_m": "Layer samples along the path ahead of the car [m] ...",
+            "lateral_m": "... at these lateral offsets [m]: 8 x 5 = 40 samples of each layer. Changing either changes the observation size, and trained models no longer fit.",
+            "vib_scale": "Measured vibration RMS [m/s^2] / vib_scale = the observation.",
+            "rate_ema": "With train.obs_hz: weight of the newest 0.5 s window in the control-rate average (Log/45)."
+        },
+        "beamng": {
+            "n_cars": "Cars, i.e. parallel environments, in one BeamNG (at most one per slot).",
+            "base_port": "Car k's MppiCpp listens on base_port + 2k and answers on base_port + 2k + 1.",
+            "slots": "Start spots [x0, y0] of the ovals on tech_ground; oval k covers x in [x0, x0+30], y in [y0-30, y0+30], >= 20 m from the next and clear of trees and rocks (Log/41)."
+        },
+        "ppo": "stable-baselines3 PPO (train_beamng.py). n_steps = decisions per environment and update (x 8 cars = 4096). gamma 0.99 and gae_lambda 0.95 look ~17 decisions (8 s) ahead. log_std_init -1 = exploration std 0.37 without gSDE (with gSDE: train.sde_log_std). normalize_reward: VecNormalize scales the reward only; observations stay raw. checkpoints: saved models per training (one every steps / checkpoints decisions).",
+        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = RL decisions of all cars together. track = the training tracks: a folder of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. Default data/beamng_rl/tracks/train: 100 tracks, layout seeds 100-199, profile genis (Log/57); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). seed = PPO's seed and the draw of the tracks per round. init_action = the policy's initial mean action and every episode's start weights: [0, 0] = the centre 100/1, [-0.8, -0.8] = 16/0.16 (the deliberately wrong start of Log/44-50). sde, sde_freq, sde_log_std: gSDE exploration (Log/45); obs_hz: the control-rate input (Log/45); Log/45 and Log/50 trained with both on and init_action [-0.8, -0.8]. In a run folder's copy this section holds the values the run used (eval_beamng.py reads the track, init_action and obs_hz from it). Until Log/56 these were command-line options.",
+        "eval": "eval_beamng.py's default. The test asks whether the policy drives the track properly: one car drives the test tracks with the policy (deterministic), BeamNG's window open, the reference path drawn in blue and the car's path in red, and after each lap a figure of the path driven with the speed, the weights, the vertical acceleration and the distance to obstacles (Log/56). track = the test tracks: default data/beamng_rl/tracks/test, 20 tracks (layout seeds 2000-2019, the old evaluation set of Log/42-45) that the training never sees (Log/57); runs whose copy has no eval.track (before Log/57) are tested on their training track. repeats = laps per track (one lap per round). For experiments --cars 8 drives the training's eight ovals at once (needed for --fixed constants); --headless turns the window off. In an evaluation folder's copy this section holds the values used."
+    }
+}

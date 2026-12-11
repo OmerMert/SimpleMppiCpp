@@ -1,0 +1,17 @@
+{
+  "name": "t128",
+  "about": "Layout seed 128 of rl_scenarios.ScenarioGenerator, profile genis: 5 obstacles [x, y, r], 1 rough zones [x, y, R, A, wavelength] on the oval (data/ovalpath.csv); mppi_seed = the MPPI's sampling-noise seed. Written by: python rl_scenarios.py --seed 100:200 --profile genis --out data/beamng_rl/tracks/train",
+  "seed": 128,
+  "profile": "genis",
+  "mppi_seed": 2074819815,
+  "obstacles": [
+    [0.7, 28.088, 1.147],
+    [23.972, -0.198, 1.269],
+    [-21.838, 4.446, 1.077],
+    [-25.598, 21.711, 0.886],
+    [23.398, 30.25, 0.819]
+  ],
+  "roughness": [
+    [-5.8, 27.066, 8.643, 0.077, 10.225]
+  ]
+}

@@ -1,0 +1,15 @@
+{
+  "name": "t2018",
+  "about": "Layout seed 2018 of rl_scenarios.ScenarioGenerator, profile genis: 3 obstacles [x, y, r], 1 rough zones [x, y, R, A, wavelength] on the oval (data/ovalpath.csv); mppi_seed = the MPPI's sampling-noise seed. Written by: python rl_scenarios.py --seed 2000:2020 --profile genis --out data/beamng_rl/tracks/test",
+  "seed": 2018,
+  "profile": "genis",
+  "mppi_seed": 1809946319,
+  "obstacles": [
+    [32.947, 12.525, 1.528],
+    [-12.1, 2.595, 1.293],
+    [-24.597, 24.79, 0.89]
+  ],
+  "roughness": [
+    [-23.743, 6.419, 7.395, 0.267, 13.534]
+  ]
+}

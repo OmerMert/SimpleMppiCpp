@@ -1,14 +1,14 @@
-"""Stall (local-minimum) test cases for the MPPI, run in the kinematic RL environment (Log/30).
+"""Stall (local-minimum) test cases for the MPPI, run on the kinematic plant (Log/30).
 
     python stall_test.py                 # every case, plant = the MPPI's own model
     python stall_test.py A_centre --mismatch
-    python stall_test.py seed2089 --mismatch   # any RL scenario seed, exactly as evaluated
+    python stall_test.py seed2089 --mismatch   # any layout seed, as the kinematic RL drew it
 
 No simulator and no RL: the C++ MPPI (server mode) drives the kinematic plant of
-mppi_gym_env.py with the fixed best-constant layer weights (100 / 1), on a hand-made
+kinematic_sim.py with the fixed best-constant layer weights (100 / 1), on a hand-made
 scenario. Runs are repeatable (seeded MPPI noise), so a fix to the MPPI can be judged on
 exactly the same situation. A run ends finished / stuck (< 0.5 m progress in 3 s) /
-collision / off-track, as in the RL environment. One figure per case goes to Log/.
+collision / off-track, as in the RL task. One figure per case goes to Log/.
 """
 import argparse
 import math
@@ -16,7 +16,7 @@ import os
 
 import numpy as np
 
-from mppi_gym_env import MPPICostMapEnv
+from kinematic_sim import KinematicSim
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
 
@@ -38,17 +38,17 @@ CASES = {
 
 
 def run_case(name, mismatch=False, seed=0):
-    env = MPPICostMapEnv(env_id=80, randomize_plant=mismatch, fixed_weights=(100.0, 1.0))
+    env = KinematicSim(env_id=80, randomize_plant=mismatch, weights=(100.0, 1.0))
     try:
         env.record = True
         case = CASES[name] if name in CASES else {"seed": int(name.removeprefix("seed"))}
-        if "seed" in case:      # the RL generator's own draw for that seed
+        if "seed" in case:      # the layout generator's own draw for that seed
             env.reset(seed=case["seed"])
         else:
-            env.reset(seed=seed, options={"scenario": dict(case)})
+            env.reset(seed=seed, scenario=dict(case))
         done, info = False, {}
         while not done:
-            _, _, term, trunc, info = env.step(np.zeros(2))
+            _, term, trunc, info = env.step()
             done = term or trunc
         return info, np.array(env.trace), env.state, env.path, env.dt, dict(env.scenario)
     finally:
@@ -103,9 +103,10 @@ def plot_case(name, info, trace, state, path, dt, scenario, out_png):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Stall test cases for the MPPI (kinematic env)")
+    ap = argparse.ArgumentParser(description="Stall test cases for the MPPI (kinematic plant)")
     ap.add_argument("cases", nargs="*", default=list(CASES))
-    ap.add_argument("--mismatch", action="store_true", help="randomized plant, as in RL training")
+    ap.add_argument("--mismatch", action="store_true",
+                    help="randomized plant, as in the kinematic RL training (Log/22-24)")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--tag", default="", help="suffix for the figure name, e.g. the fix tried")
     args = ap.parse_args()

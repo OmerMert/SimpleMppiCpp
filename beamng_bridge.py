@@ -20,7 +20,6 @@ Important conventions (identified from hello-world test):
 """
 import math
 import os
-import sys
 import socket
 import struct
 import subprocess
@@ -61,25 +60,13 @@ PY_LISTEN_PORT  = 5006
 RUNS_DIR = os.environ.get("MPPI_RUNS_DIR") or os.path.join(
     "runs", "beamng_rl", time.strftime("%Y%m%d_%H%M%S"))
 
-# Usage:  python beamng_bridge.py [mode]       (mode: arg 1 or MPPI_MODE env)
-#   realtime -> default. No pausing; the simulation runs at real time and the controller
-#               has to keep up (solve < 50 ms): how it drives the live sim (Log/26).
-#   step     -> the sim is paused while the controller thinks, then advanced exactly one
-#               tick (a true 20 Hz) per control: deterministic, independent of wall-clock
-#               speed. Without pausing BeamNG free-runs during the solve, so the control
-#               rate depends on the loop's round-trips (~25 Hz here).
-MODE = (sys.argv[1] if len(sys.argv) > 1
-        else os.environ.get("MPPI_MODE", "realtime")).lower()
-if MODE not in ("step", "realtime"):
-    print(f"[Bridge] WARNING: unknown mode '{MODE}', falling back to 'step'.")
-    MODE = "step"
-PAUSE_DURING_SOLVE = (MODE == "step")
+# Usage:  python beamng_bridge.py
+# The simulation always runs in real time and the controller has to keep up (solve < 50 ms),
+# as on the real car (Log/26). The paused step mode was removed on 2026-11-28 (Log/39).
 
-# Live red-trajectory drawing costs an extra BeamNG round-trip every few steps. In realtime
-# the loop period is what limits the control rate, so drawing is off there by default; in
-# step mode it is free (the sim is paused anyway) and useful to watch. Override with
-# MPPI_DRAW=1/0.
-DRAW_TRAJECTORY = os.environ.get("MPPI_DRAW", "1" if MODE == "step" else "0") == "1"
+# Live red-trajectory drawing costs an extra BeamNG round-trip every few steps, and the loop
+# period is what limits the control rate, so it is off by default. MPPI_DRAW=1 turns it on.
+DRAW_TRAJECTORY = os.environ.get("MPPI_DRAW", "0") == "1"
 # Print a breakdown of where each loop iteration's wall-clock time goes (poll / control /
 # step / draw / controller). Set MPPI_PROFILE=0 to silence.
 PROFILE_LOOP = os.environ.get("MPPI_PROFILE", "1") == "1"
@@ -300,14 +287,9 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
 
 
 def main():
-    print(f"[Bridge] MODE = {MODE.upper()}  "
-          + ("(sim paused during the solve -> true 20 Hz, deterministic)"
-             if MODE == "step" else
-             "(sim runs in real time; the controller must keep up - solve < 50 ms)"))
     # Log the switches that affect timing results, so it stays clear afterwards which run
     # was taken under which settings (see Log/13 on frame sync).
-    print(f"[Bridge] DRAW_TRAJECTORY = {int(DRAW_TRAJECTORY)} | "
-          f"PAUSE_DURING_SOLVE = {int(PAUSE_DURING_SOLVE)} | PROFILE = {int(PROFILE_LOOP)}")
+    print(f"[Bridge] DRAW_TRAJECTORY = {int(DRAW_TRAJECTORY)} | PROFILE = {int(PROFILE_LOOP)}")
     # (main() has its own local 'data' - the UDP packet - so no config reads in here.)
     print(f"[Bridge] Scenario = {os.path.relpath(SCENARIO_FILE)} | rough ground = "
           f"{int(ROUGH_TERRAIN)} | w_obs = {W_OBS:g}, w_rough = {W_ROUGH:g} | logs -> {RUNS_DIR}")
@@ -375,8 +357,8 @@ def main():
 
         scenario.make(bng)
 
-        # DETERMINISTIC for the whole startup (load, settle, calibration, teleport) in BOTH
-        # modes: those phases drive the sim with bng.control.step(...), which requires the
+        # DETERMINISTIC for the whole startup (load, settle, calibration, teleport): those
+        # phases drive the sim with bng.control.step(...), which requires the
         # deterministic/paused clock. Realtime only switches over right before the main loop
         # (see "realtime switch" below) - switching here froze the startup sequence.
         bng.settings.set_deterministic(20)  # 20 Hz = MPPI delta_t 0.05
@@ -538,7 +520,9 @@ def main():
 
         # --- Uneven terrain (optional, MPPI_ROUGH=1) ---
         # Must come after calibration: the heightmap is aligned with world_to_mppi.
-        # Purely a simulator-side disturbance; no controller is aware of it.
+        # These are the physical bumps, built from the master's zones (not from the CSV).
+        # The MPPI never sees the heights; it sees the zones only as the roughness cost
+        # layer (ROUGHNESS_FILE, made by make_beamng_scenario.py), Log/28.
         if ROUGH_TERRAIN:
             zones = load_roughness_zones(ROUGHNESS)
             if zones:
@@ -569,11 +553,10 @@ def main():
         #  * non-deterministic + resume: step() "assumes the sim is paused", and the settle
         #    loops above leave it paused. The realtime main loop never calls step(), so
         #    without resume() the sim stays frozen and the car never moves.
-        if MODE == "realtime":
-            bng.settings.set_steps_per_second(50)
-            bng.settings.set_nondeterministic()
-            bng.control.resume()
-            print("[Bridge] Realtime: the sim runs on its own clock (50 sps, resumed)")
+        bng.settings.set_steps_per_second(50)
+        bng.settings.set_nondeterministic()
+        bng.control.resume()
+        print("[Bridge] Realtime: the sim runs on its own clock (50 sps, resumed)")
 
         print("[Bridge] MPPI loop starting...\n")
 
@@ -586,34 +569,20 @@ def main():
         # --- Per-step trajectory log (diagnostics only; no effect on driving) ---
         os.makedirs(RUNS_DIR, exist_ok=True)
         shutil.copy(SCENARIO_FILE, RUNS_DIR)    # the layout this run drove, next to its log
-        run_log_name = os.path.join(
-            RUNS_DIR, "run_log_cpp.csv" if MODE == "step" else "run_log_cpp_realtime.csv")
+        run_log_name = os.path.join(RUNS_DIR, "run_log_cpp_realtime.csv")
         run_log = open(run_log_name, "w", newline="")
-        # step_ms = how long bng.control.step(1) took in the PREVIOUS iteration, i.e. how
-        # long BeamNG needed to advance one tick and present a frame. In step mode the C++
-        # solve queues behind that frame on the GPU, so solve_ms tracks step_ms - logging
-        # both makes that correlation measurable instead of inferred (see Log/13).
         run_log.write("step,t,solve_ms,mx,my,myaw_deg,v,min_dist,ref_x,ref_y,"
-                      "steer_rad,accel_cmd,throttle,brake,z,vz,step_ms\n")
+                      "steer_rad,accel_cmd,throttle,brake,z,vz\n")
 
         timeout_count = 0     # consecutive C++ command timeouts
         last_draw_idx = 0     # last trajectory index drawn live in BeamNG
-        last_step_ms = 0.0    # previous iteration's bng.control.step() wall time
         left_start = False    # car has driven clear of the start (closed-loop path guard)
 
         # Where each loop iteration's wall-clock goes (ms, accumulated for the periodic print)
-        prof = {"pause": 0.0, "poll": 0.0, "ctrl_wait": 0.0, "apply": 0.0,
-                "step": 0.0, "draw": 0.0, "n": 0}
+        prof = {"poll": 0.0, "ctrl_wait": 0.0, "apply": 0.0, "draw": 0.0, "n": 0}
 
         while True:
             _t_iter = time.perf_counter()
-            # Freeze the sim BEFORE reading state, so it stays frozen through the (slow)
-            # solve wait below -> the car does not drift while the controller thinks.
-            # step(1, wait=True) later advances exactly one tick from this paused state.
-            if PAUSE_DURING_SOLVE:
-                _t = time.perf_counter()
-                bng.control.pause()
-                prof["pause"] += (time.perf_counter() - _t) * 1000
             _t = time.perf_counter()
             vehicle.sensors.poll("state")   # only what we use -> one request, less latency
             prof["poll"] += (time.perf_counter() - _t) * 1000
@@ -754,21 +723,14 @@ def main():
                           f"{mx:.3f},{my:.3f},"
                           f"{math.degrees(myaw):.2f},{v:.3f},{min_dist:.3f},"
                           f"{ref_x:.3f},{ref_y:.3f},{steer_rad:.4f},{accel_cmd:.4f},"
-                          f"{throttle:.3f},{brake:.3f},{pz_w:.3f},{vz_w:.3f},"
-                          f"{last_step_ms:.3f}\n")
+                          f"{throttle:.3f},{brake:.3f},{pz_w:.3f},{vz_w:.3f}\n")
             run_log.flush()
 
-            # Only DRIVE the sim clock in deterministic (step) mode. In realtime the sim runs
-            # on its own clock, so calling step(1, wait=True) here would just burn ~88 ms/iter
-            # waiting out a tick and throttle the control rate to ~6.5 Hz.
-            if MODE == "step":
-                _t = time.perf_counter()
-                bng.control.step(1, wait=True)
-                last_step_ms = (time.perf_counter() - _t) * 1000
-                prof["step"] += last_step_ms
+            # No step() here: the sim runs on its own clock, and step(1, wait=True) would
+            # wait out a tick every iteration and throttle the control rate to ~6.5 Hz.
             step_count += 1
 
-            # RED trajectory drawn live in BeamNG (extra round-trip; off in realtime)
+            # RED trajectory drawn live in BeamNG (extra round-trip; off by default)
             if DRAW_TRAJECTORY and len(trajectory_world) - last_draw_idx >= 3:
                 _t = time.perf_counter()
                 try:
@@ -785,9 +747,9 @@ def main():
             if PROFILE_LOOP and prof["n"] >= 20:
                 n = prof["n"]
                 print(f"[PROFILE] loop {prof['iter']/n:6.1f} ms/step = "
-                      f"pause {prof['pause']/n:5.1f} + poll {prof['poll']/n:5.1f} + "
+                      f"poll {prof['poll']/n:5.1f} + "
                       f"kontrol-bekle {prof['ctrl_wait']/n:6.1f} + uygula {prof['apply']/n:5.1f} + "
-                      f"step {prof['step']/n:5.1f} + ciz {prof['draw']/n:5.1f}")
+                      f"ciz {prof['draw']/n:5.1f}")
                 for k in prof:
                     prof[k] = 0.0
                 prof["n"] = 0
