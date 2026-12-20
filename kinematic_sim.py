@@ -92,7 +92,7 @@ class KinematicSim:
     """
 
     def __init__(self, env_id=0, base_port=5100, randomize_plant=True, scenario_kwargs=None,
-                 weights=E.W_CENTER, exe=None, seed=None):
+                 weights=(100.0, 1.0), exe=None, seed=None):
         self.env_id = env_id
         self.cfg, self.path = E.load_cfg()
         self.s_path = path_arclength(self.path)
@@ -158,8 +158,8 @@ class KinematicSim:
 
     def _solve(self, t, s, w_obs, w_rough):
         x, y, yaw, v = s
-        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, v, 1, 2, w_obs, w_rough, 0.0, 0.0),
-                         self.addr)
+        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, v, 1, 2, w_obs, w_rough,
+                                     *[0.0] * 6), self.addr)
         _, steer, accel, solve_ms, _ = self._recv_ctrl(
             10.0, lambda p: p[4] in (0, 1) and abs(p[0] - t) < 1e-9)
         return steer, accel, solve_ms
@@ -189,7 +189,9 @@ class KinematicSim:
         # The MPPI's sampling noise is part of the run too: drawn from the run's rng, it
         # makes a seeded run fully repeatable.
         self.scenario.setdefault("mppi_seed", int(self.rng.integers(0, 2**31 - 1)))
-        self.gen.write(self.scenario, self.scn_dir)
+        # the obstacle layer and its weight 100 of the stall tests (Log/30-35), not the step
+        # layer of Log/60
+        self.gen.write(self.scenario, self.scn_dir, first_layer="obstacle")
         self.circles = np.array(self.scenario["obstacles"], dtype=float).reshape(-1, 3)
         self._load_scenario(self.scn_dir)
 

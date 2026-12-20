@@ -59,6 +59,8 @@ double      obstacle_costmap_weight;
 // Absent file or weight 0 disables it, which keeps the paper configuration unchanged.
 std::string roughness_filepath;
 double      roughness_cost_weight;
+// config ROUGH_MIN_SPEED: minimum speed where the roughness layer is > 0 (Log/64); weight 0 = off
+double      rough_min_speed = 0.0, rough_min_speed_weight = 0.0;
 
 
 // [x,y,r] circles or [x,y,w,h] rectangles (as their circumscribing circle).
@@ -126,6 +128,11 @@ void ReadConfig() {
 
     roughness_filepath    = cfg.value("ROUGHNESS_FILE", std::string(""));
     roughness_cost_weight = cfg.value("ROUGHNESS_COST_WEIGHT", 0.0);
+    {
+        const json ms = cfg.value("ROUGH_MIN_SPEED", json::object());
+        rough_min_speed        = ms.value("speed", 0.0);
+        rough_min_speed_weight = ms.value("weight", 0.0);
+    }
 
     // Obstacles for the CBF: exact circles from OBSTACLES_FILE. Either the scenario master
     // (data/beamng_rl/scenario.json, an object whose "obstacles" key holds [x,y,r] or
@@ -229,6 +236,7 @@ bool loadGrid(const std::string& filepath, std::vector<float>& out,
 //    "obstacle_layer_file": ".../obstacle_layer.csv",
 //    "roughness_layer_file": ".../roughness_layer.csv",
 //    "ref_path_file": "data/ovalpath.csv",              (optional)
+//    "obstacle_layer_speed_scaled": true,               (optional, Log/60: the step layer)
 //    "mppi_seed": 12345}                                (optional)
 // Both layers share the grid. The layer weights are not part of the scenario; they come
 // with every StateWeightsPacket. mppi_seed restarts the sampling noise, so the same
@@ -261,6 +269,7 @@ bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err
         if (!loadGrid(obs_file, grid, rows, cols)) { err = "bad grid " + obs_file; return false; }
         mppi.set_obstacle_costmap(grid, rows, cols, res, x_min, y_min, g_w_obstacle);
     }
+    mppi.set_obstacle_costmap_speed_scaled(sc.value("obstacle_layer_speed_scaled", false));
     const std::string rough_file = sc.value("roughness_layer_file", std::string(""));
     if (!rough_file.empty()) {
         if (!loadGrid(rough_file, grid, rows, cols)) { err = "bad grid " + rough_file; return false; }
@@ -349,6 +358,10 @@ void SimulateBeamNG(MPPIController& mppi, SOCKET serverSocket, SOCKADDR_IN destA
             g_w_obstacle = (float)in.w[0];
             g_w_rough    = (float)in.w[1];
             mppi.set_layer_weights(g_w_obstacle, g_w_rough);
+        }
+        if (in.n_weights >= 5) {     // tracking weights (Log/60): position (x and y), yaw, speed
+            const Vector4d w_track(in.w[2], in.w[2], in.w[3], in.w[4]);
+            mppi.set_tracking_weights(w_track, w_track);      // terminal = stage (user's choice)
         }
 
         State x0;
@@ -464,6 +477,7 @@ int main(int argc, char* argv[]) {
     );
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
     mppi.set_ref_point_lr(ref_point_lr);
+    mppi.set_rough_min_speed(rough_min_speed, rough_min_speed_weight);
 
     // Grid bounds convention must match rl_scenarios.py exactly.
     const float grid_x_min = (float)(ref_path.col(0).minCoeff() - grid_margin);
@@ -508,6 +522,9 @@ int main(int argc, char* argv[]) {
               << " lambda=" << param_lambda << std::endl;
     std::cout << "[CONFIG] footprint: " << vehicle_width << " x " << vehicle_length
               << " m, safety_margin " << vehicle_safety_margin << std::endl;
+    std::cout << "[CONFIG] rough min speed: " << rough_min_speed << " m/s, weight "
+              << rough_min_speed_weight
+              << (rough_min_speed > 0.0 && rough_min_speed_weight > 0.0 ? "" : " (off)") << std::endl;
 
     SimulateBeamNG(mppi, serverSocket, destAddr, server);
 

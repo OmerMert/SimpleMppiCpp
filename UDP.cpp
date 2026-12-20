@@ -108,7 +108,7 @@ bool receiveIncoming(SOCKET sock, IncomingPacket& out, int timeout_ms) {
         out.state.yaw   = p.yaw;
         out.state.v     = p.v;
         out.state.valid = p.valid;
-        out.n_weights   = p.n_weights < 0 ? 0 : (p.n_weights > 4 ? 4 : p.n_weights);
+        out.n_weights   = p.n_weights < 0 ? 0 : (p.n_weights > 8 ? 8 : p.n_weights);
         for (int i = 0; i < out.n_weights; ++i) out.w[i] = p.w[i];
         out.kind = IncomingPacket::STATE;
         return true;

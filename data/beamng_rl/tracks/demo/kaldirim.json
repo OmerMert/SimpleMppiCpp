@@ -1,0 +1,16 @@
+{
+  "name": "kaldirim",
+  "about": "Demonstration track for the elevation map (Log/58). Top straight (s 62-92 m): a very rough road (one zone, A 0.3 m, wavelength 6 m) with a flat 15 cm curb on its inner side, 1.5-3.7 m left of the path; the bumps fade in over 0.5 m beside the curb. Bottom straight: a low 8 cm block on the path that can be driven over. Left bend: two impassable obstacles (from t2014). Written by hand.",
+  "mppi_seed": 58,
+  "obstacles": [
+    [-26.926, 20.299, 1.012],
+    [-18.27, 2.751, 0.958]
+  ],
+  "roughness": [
+    [0.0, 30.0, 9.0, 0.3, 6.0]
+  ],
+  "elevation": [
+    {"type": "curb", "s": [64.0, 90.0], "offset": 2.6, "width": 2.2, "height": 0.15},
+    {"type": "block", "x": -8.0, "y": 0.0, "r": 0.7, "height": 0.08}
+  ]
+}

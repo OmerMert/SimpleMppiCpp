@@ -21,10 +21,13 @@ with them.
     ~3x (Log/41); the model value is logged next to it (weighted with C_ROUGH_MODEL).
   * Observation (OBS_DIM numbers): speed, lateral and heading error, the current weights
     (as actions), both layers sampled on a grid ahead (rl_task.S_AHEAD x LATERAL, in
-    reference units, Log/55), the measured vibration (RMS of that acceleration over the
-    last 0.5 s) and, with obs_hz, the car's control rate (Log/45).
-  * Action: 2 numbers in [-1, 1], weight = centre * 10 ** (SPAN * a). The centre is base_w
-    per layer reference value (rl_task.W_CENTER, 100 / 1 today; Log/55); SPAN = 1 decade.
+    reference units, Log/55, times OBS_LAYER_SCALE), the measured vibration (RMS of that
+    acceleration over the last 0.5 s) and, with obs_hz, the car's control rate (Log/45).
+  * Layers (Log/60): the elevation map's step layer (rl_scenarios.step_layer; the obstacle
+    layer until Log/59) and the roughness layer, both in the TOK bump's vertical-acceleration
+    units; the controller weights both by v^2.
+  * Action: rl_task.N_W = 5 numbers in [-1, 1] (Log/60): the step and roughness layer weights
+    and the MPPI's tracking weights for position, heading and speed (rl_task.to_weights).
   * Time: simulated seconds throughout (BeamNG's Timer, sampled by the main thread). The
     simulation is paused only while PPO updates its network (pause() / resume()).
 """
@@ -45,7 +48,8 @@ from beamng_cars import (BNG_HOME, BNG_USER, FPS, N_CARS, SLOTS, WATCH, Car, Mpp
                          build_heightmap_slots, ground_z, load_layout_scenario,
                          read_fps_settings, restore_fps_settings, set_nominal_frame,
                          set_realtime, setup_ground)
-from rl_scenarios import LAYER_REFERENCE, GRID_RES, ScenarioGenerator, kappa_at, load_tracks
+from rl_scenarios import (LAYER_REFERENCE, GRID_RES, ScenarioGenerator, dilate, kappa_at,
+                          load_tracks)
 from rl_settings import RL
 
 # The settings come from rl_config.json (rl_settings.py; its _comments explain each one).
@@ -54,10 +58,13 @@ SETTLE_S = float(RL["timing"]["settle_s"])        # a restarted car drops ~0.5 m
 GRACE_S = float(RL["timing"]["grace_s"])          # no roughness penalty right after the start
 ROUND_S = float(RL["train"]["round_s"])           # simulated seconds with the same 8 layouts
 VIB_SCALE = float(RL["observation"]["vib_scale"])     # m/s^2 -> observation units
-BASE_W = E.W_CENTER                               # 100 / 1: base_w per layer reference (Log/55)
-LAYER_REF = (LAYER_REFERENCE["obstacle"], LAYER_REFERENCE["roughness"])   # both 1 today
-SPAN = float(RL["action"]["span_decades"])        # decades either way of BASE_W
-OBS_DIM = 5 + 2 * len(E.S_AHEAD) * len(E.LATERAL) + 1
+BASE_W = E.W_CENTER                               # the weights at action 0 (rl_task, Log/60)
+LAYER_REF = (LAYER_REFERENCE["step"], LAYER_REFERENCE["roughness"])   # both 1 today
+# Both layers in the observation, in reference units times this: a 8 cm curb's edge and
+# 3 m bumps of 0.15 m (both ~6.5) read ~1.3; until Log/59 the roughness had 0.5, the
+# obstacle layer (0..1) 1.
+OBS_LAYER_SCALE = 0.2
+OBS_DIM = 3 + E.N_W + 2 * len(E.S_AHEAD) * len(E.LATERAL) + 1
 RATE_EMA = float(RL["observation"]["rate_ema"])   # obs_hz: weight of the newest 0.5 s window
 PATH, S_PATH, NORMALS, N_PATH = E.PATH, E.S_PATH, E.NORMALS, E.N_PATH
 V_REF = float(np.median(PATH[:, 3]))
@@ -65,18 +72,9 @@ FAIL = ("collision", "off_track", "stuck")
 # (t, mx, my, myaw, v, gz2, clear, e_lat, prog, idx, az_model, solve_ms) at the start
 START = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float("inf"), 0.0, 0.0, 0, 0.0, 0.0)
 EP_KEYS = ("round", "car", "track", "outcome", "return", "progress", "time",
-           "rough_meas", "rough_model", "near_pen", "dev_pen", "smooth_pen", "min_clear",
-           "vib_max", "w_obs_mean", "w_rough_mean", "decisions", "hz", "err")
-
-
-def to_weights(a):
-    a = np.clip(np.asarray(a, dtype=float), -1.0, 1.0)
-    return (BASE_W[0] * 10.0 ** (SPAN * a[0]), BASE_W[1] * 10.0 ** (SPAN * a[1]))
-
-
-def to_action(w):
-    return [math.log10(max(w[0], 1e-9) / BASE_W[0]) / SPAN,
-            math.log10(max(w[1], 1e-9) / BASE_W[1]) / SPAN]
+           "rough_meas", "rough_model", "near_pen", "dev_pen", "smooth_pen", "e_max", "min_clear",
+           "vib_max", *(f"w_{n}_mean" for n in E.W_NAMES), "decisions", "hz", "err")
+to_weights, to_action = E.to_weights, E.to_action  # action <-> the N_W weights (rl_task)
 
 
 def layer_samples(gen, layers, idx):
@@ -128,6 +126,8 @@ class CarWorker(threading.Thread):
         self.k, self.mppi, self.clock = k, mppi, clock
         self.car, self.lay_dir, self.track = None, None, ""
         self.circles, self.zones, self.layers = np.zeros((0, 3)), [], None
+        self.obs_layers = None        # what the policy samples: the step layer dilated (Log/62)
+        self.rough_scale = None       # (grid, x_min, y_min): bump scale near curbs, blocks (Log/58)
         self.g_ref = -9.805
         self.weights = BASE_W
         self.mode, self.outcome, self.err = "idle", None, None
@@ -156,6 +156,14 @@ class CarWorker(threading.Thread):
                 with self.lock:
                     self.mode, self.outcome = "done", "error"
         self.parked.set()
+
+    def _rough_scale(self, mx, my):
+        """The bumps' scale here: 0 on a curb or low block, fading in beside it (Log/58)."""
+        if self.rough_scale is None:
+            return 1.0
+        grid, x_min, y_min = self.rough_scale
+        c, r = int((mx - x_min) / GRID_RES), int((my - y_min) / GRID_RES)
+        return float(grid[r, c]) if 0 <= r < grid.shape[0] and 0 <= c < grid.shape[1] else 1.0
 
     def _start(self):
         self.mppi.load(self.lay_dir)                  # this layout, MPPI state reset
@@ -190,7 +198,7 @@ class CarWorker(threading.Thread):
         p = PATH[new]
         e_lat = (mx - p[0]) * NORMALS[new, 0] + (my - p[1]) * NORMALS[new, 1]
         clear = E.clearance(mx, my, myaw, self.circles)
-        az_model = kappa_at(mx, my, self.zones) * v * v
+        az_model = self._rough_scale(mx, my) * kappa_at(mx, my, self.zones) * v * v
         rec = (t, mx, my, myaw, v, gz2, clear, e_lat, self.prog, new, az_model, r[3])
         self.loops += 1
         if self.trace is not None:
@@ -220,7 +228,7 @@ class CarWorker(threading.Thread):
 
 
 class BeamNGVecEnv(VecEnv):
-    def __init__(self, run_dir, track, round_s=ROUND_S, start_action=(0.0, 0.0), obs_hz=False,
+    def __init__(self, run_dir, track, round_s=ROUND_S, start_action=None, obs_hz=False,
                  headless=True, seed=0):
         # obs_hz: one more observation, the car's control rate (Log/45). In real time the
         # machine's speed moves the reward more than the weights do (Log/44: 1 Hz ~ 5 points
@@ -229,7 +237,7 @@ class BeamNGVecEnv(VecEnv):
         self.obs_hz = bool(obs_hz)
         self.obs_dim = OBS_DIM + int(self.obs_hz)
         super().__init__(N_CARS, spaces.Box(-np.inf, np.inf, (self.obs_dim,), np.float32),
-                         spaces.Box(-1.0, 1.0, (2,), np.float32))
+                         spaces.Box(-1.0, 1.0, (E.N_W,), np.float32))
         self.run_dir = run_dir
         os.makedirs(os.path.join(run_dir, "layouts"), exist_ok=True)
         # The layers' grid; the generator's random draw is not used here (Log/52).
@@ -250,7 +258,12 @@ class BeamNGVecEnv(VecEnv):
         # first decision's smoothness penalty is measured from them. 0 = BASE_W. A training
         # from a deliberately wrong start (Log/44) sets them to the policy's initial action,
         # so that it differs from the first training only in the start point.
+        if start_action is None:
+            start_action = np.zeros(E.N_W)
         self.start_action = np.clip(np.asarray(start_action, dtype=float), -1.0, 1.0)
+        if self.start_action.shape != (E.N_W,):
+            raise ValueError(f"start_action: {E.N_W} numbers ({', '.join(E.W_NAMES)}), "
+                             f"not {list(self.start_action)} (two until Log/60)")
         self.w_start = to_weights(self.start_action)
         self.clock = SimClock()
         if os.name == "nt":                            # no standby while training (Log/41)
@@ -273,7 +286,7 @@ class BeamNGVecEnv(VecEnv):
         self.cars, self.hmap, self.round, self.started, self.paused = None, None, 0, False, True
         self.round_t0 = self.t_tick = 0.0
         self.actions = np.zeros((N_CARS, 2))
-        self.prev_a = np.zeros((N_CARS, 2))
+        self.prev_a = np.zeros((N_CARS, E.N_W))
         self.prev_rec = [START] * N_CARS
         self.vib = np.zeros(N_CARS)
         self.rate = np.full(N_CARS, 25.0)              # control loops per sim second, smoothed
@@ -360,17 +373,20 @@ class BeamNGVecEnv(VecEnv):
         for k, trk in enumerate(tracks or self._draw_tracks()):
             scn = {"obstacles": trk["obstacles"], "roughness": trk["roughness"],
                    "mppi_seed": int(trk["mppi_seed"])}
+            if trk.get("elevation"):                   # curbs and low blocks (Log/58)
+                scn["elevation"] = trk["elevation"]
             d = self.gen.write(scn, os.path.join(self.run_dir, "layouts",
                                                  f"r{self.round:04d}_c{k}"))
             lay.append((trk["name"], scn, d))
         circles = [np.array(s["obstacles"], dtype=float).reshape(-1, 3) for _, s, _ in lay]
         zones = [[tuple(z) for z in s["roughness"]] for _, s, _ in lay]
+        feats = [s.get("elevation", []) for _, s, _ in lay]
         cars = [Car(k, *SLOTS[k]) for k in range(N_CARS)]
         for c in cars:
             c.veh.sensors.attach("gforces", GForces())
         load_layout_scenario(self.bng, f"rl_r{self.round}", cars, circles)
         cars[0].veh.sensors.attach("timer", Timer())
-        self.hmap = build_heightmap_slots(zones)
+        self.hmap = build_heightmap_slots(zones, feats)
         setup_ground(self.bng, cars, self.hmap)      # import, every car on its start
         for c in cars:
             set_nominal_frame(c)
@@ -381,8 +397,12 @@ class BeamNGVecEnv(VecEnv):
             g = float(c.veh.sensors["gforces"]["gz2"])
             w.car, w.track, w.lay_dir = c, lay[k][0], lay[k][2]
             w.circles, w.zones = circles[k], zones[k]
-            w.layers = (self.gen.obstacle_layer(lay[k][1]["obstacles"]),
-                        self.gen.roughness_layer(lay[k][1]["roughness"]))
+            w.layers = (self.gen.step_layer(feats[k], lay[k][1]["obstacles"]),
+                        self.gen.roughness_layer(lay[k][1]["roughness"], feats[k]))
+            # the policy sees the step layer widened by one cell (rl_scenarios.dilate, Log/62)
+            w.obs_layers = (dilate(w.layers[0]), w.layers[1])
+            w.rough_scale = ((self.gen.roughness_fade(self.gen.gx, self.gen.gy, feats[k]),
+                              self.gen.x_min, self.gen.y_min) if feats[k] else None)
             w.g_ref = g if abs(g + 9.805) < 0.3 else -9.805
             self._arm(k)
         set_realtime(self.bng, FPS)                # 50 fps, own clock, resumed
@@ -418,6 +438,7 @@ class BeamNGVecEnv(VecEnv):
     @staticmethod
     def _new_ep():
         return dict(ret=0.0, rough_meas=0.0, rough_model=0.0, near=0.0, dev=0.0, smooth=0.0,
+                    e_max=0.0,
                     min_clear=float("inf"), vib_max=0.0, w=[], n=0, progress=0.0, time=0.0)
 
     def _window(self, k, recs, new_episode):
@@ -437,6 +458,7 @@ class BeamNGVecEnv(VecEnv):
             ep["rough_model"] += E.C_ROUGH_MODEL * az_model ** 2 * dt
             ep["near"] += near
             ep["dev"] += dev
+            ep["e_max"] = max(ep["e_max"], abs(e_lat))    # how far it strayed (Log/61)
             ep["min_clear"] = min(ep["min_clear"], clear)
             if t > GRACE_S:
                 a2.append(az * az)
@@ -454,13 +476,14 @@ class BeamNGVecEnv(VecEnv):
         _, mx, my, myaw, v, _, _, e_lat, _, idx, _, _ = last
         idx = int(idx)
         e_yaw = (myaw - PATH[idx, 2] + math.pi) % (2.0 * math.pi) - math.pi
-        o, r = layer_samples(self.gen, w.layers, idx)
+        o, r = layer_samples(self.gen, w.obs_layers, idx)
         o, r = o / LAYER_REF[0], r / LAYER_REF[1]      # in reference units (Log/55)
+        o, r = OBS_LAYER_SCALE * o, OBS_LAYER_SCALE * r
         head = [v / V_REF, e_lat / 2.0, e_yaw / 0.5, *to_action(weights)]
         tail = [min(self.vib[k], 5.0) / VIB_SCALE]
         if self.obs_hz:                                # 25 Hz -> +1, 15 Hz -> -1
             tail.append((self.rate[k] - 20.0) / 5.0)
-        return np.concatenate([head, o, 0.5 * r, tail]).astype(np.float32)
+        return np.concatenate([head, o, r, tail]).astype(np.float32)
 
     def _finish(self, k, outcome, err=""):
         ep, w = self.ep[k], self.workers[k]
@@ -470,9 +493,10 @@ class BeamNGVecEnv(VecEnv):
                    time=round(ep["time"], 2), rough_meas=round(ep["rough_meas"], 3),
                    rough_model=round(ep["rough_model"], 3), near_pen=round(ep["near"], 3),
                    dev_pen=round(ep["dev"], 3), smooth_pen=round(ep["smooth"], 3),
+                   e_max=round(ep["e_max"], 3),
                    min_clear=round(ep["min_clear"], 3), vib_max=round(ep["vib_max"], 3),
-                   w_obs_mean=round(float(np.exp(np.log(ws[:, 0]).mean())), 2),
-                   w_rough_mean=round(float(np.exp(np.log(ws[:, 1]).mean())), 3),
+                   **{f"w_{n}_mean": round(float(np.exp(np.log(ws[:, j]).mean())), 4)
+                      for j, n in enumerate(E.W_NAMES)},
                    decisions=ep["n"], hz=round(w.loops / max(ep["time"], 1e-6), 1), err=err)
         append_row(self.ep_csv, row)
         self.recent.append(row)
@@ -486,7 +510,7 @@ class BeamNGVecEnv(VecEnv):
         return np.stack([self._obs(k) for k in range(N_CARS)])
 
     def step_async(self, actions):
-        self.actions = np.clip(np.asarray(actions, dtype=float).reshape(N_CARS, 2), -1.0, 1.0)
+        self.actions = np.clip(np.asarray(actions, dtype=float).reshape(N_CARS, E.N_W), -1.0, 1.0)
 
     def step_wait(self):
         self.resume()

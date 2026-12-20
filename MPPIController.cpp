@@ -130,7 +130,9 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
         obstacle_costmap_data.empty() ? nullptr : obstacle_costmap_data.data(),
         obs_rows, obs_cols, obs_res, obs_x_min, obs_y_min, obstacle_costmap_weight,
         roughness_data.empty() ? nullptr : roughness_data.data(),
-        rough_rows, rough_cols, rough_res, rough_x_min, rough_y_min, roughness_weight
+        rough_rows, rough_cols, rough_res, rough_x_min, rough_y_min, roughness_weight,
+        obstacle_costmap_speed_scaled ? 1 : 0,
+        rough_min_speed, rough_min_speed_weight
     );
 
     t_gpu += ms_since(t_phase); t_phase = Clock::now();
@@ -333,9 +335,23 @@ void MPPIController::set_roughness_map(const std::vector<float>& data, int rows,
     roughness_weight = weight > 0.0f ? weight : 0.0f;
 }
 
+void MPPIController::set_rough_min_speed(double speed, double weight) {
+    rough_min_speed        = speed > 0.0 ? (float)speed : 0.0f;
+    rough_min_speed_weight = (speed > 0.0 && weight > 0.0) ? (float)weight : 0.0f;
+}
+
 void MPPIController::set_layer_weights(float obstacle_weight, float rough_weight) {
     obstacle_costmap_weight = obstacle_weight > 0.0f ? obstacle_weight : 0.0f;
     roughness_weight        = rough_weight > 0.0f ? rough_weight : 0.0f;
+}
+
+void MPPIController::set_obstacle_costmap_speed_scaled(bool on) {
+    obstacle_costmap_speed_scaled = on;
+}
+
+void MPPIController::set_tracking_weights(const Vector4d& stage, const Vector4d& terminal) {
+    stage_cost_weight = stage;
+    terminal_cost_weight = terminal;
 }
 
 void MPPIController::set_obstacles(const std::vector<Obstacle>& obs) {

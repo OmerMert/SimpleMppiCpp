@@ -4,8 +4,9 @@ Reads rl_runs/<name>/episodes_beamng.csv (one row per episode) and the run's rl_
 and draws, per round (300 s of driving by all 8 cars):
   (a) the return of the laps that ended (as PPO gets it, before VecNormalize's scaling),
   (b) how the laps ended: finished, or failed (collision, stuck, off the track),
-  (c), (d) the weights the policy picked (mean over its decisions), with the start and the
-      ends of the action range,
+  (c) the two layer weights and (d) the three tracking weights (Log/60) the policy picked
+      (geometric mean over its decisions), each per its centre, with the ends of the range;
+      runs before Log/60 have only the obstacle and roughness weights (in (c)),
   (e) the control rate (in real time a slower machine costs return, Log/44).
 The last round is left out: the training ended in it (or is still running).
 
@@ -40,31 +41,53 @@ def load(run_dir):
     return by, (rounds[:-1] if len(rounds) > 1 else rounds)
 
 
-def weight_range(run_dir):
-    """Start weights and the ends of the action range, from the run's settings copy."""
+def weight_names(by):
+    """The weights the run's episodes logged: step, rough, position, yaw, speed (Log/60), or
+    obs, rough before."""
+    first = next(iter(by.values()))[0]
+    return [c[2:-5] for c in first if c.startswith("w_") and c.endswith("_mean")]
+
+
+def weight_info(run_dir, names):
+    """Per weight: its centre and the ends of its action range per centre, from the run's
+    settings copy; the tracking weights' centre is config.json stage_cost_weight (Log/60)."""
     cfg = json.load(open(os.path.join(run_dir, "rl_config.json"), encoding="utf-8"))
-    a, span = cfg["action"], float(cfg["action"]["span_decades"])
-    centre = (float(a["base_w_obs"]) / LAYER_REFERENCE["obstacle"],
-              float(a["base_w_rough"]) / LAYER_REFERENCE["roughness"])
-    start = cfg["train"].get("init_action", [0.0, 0.0])
-    return [dict(start=c * 10 ** (span * s), lo=c * 10 ** -span, hi=c * 10 ** span)
-            for c, s in zip(centre, start)]
+    a = cfg["action"]
+    span = float(a["span_decades"])
+    if "base_w_obs" in a:                    # before Log/60: obstacle and roughness layer
+        centre = [float(a["base_w_obs"]) / LAYER_REFERENCE["obstacle"],
+                  float(a["base_w_rough"]) / LAYER_REFERENCE["roughness"]]
+        down = up = [span, span]
+    else:
+        here = os.path.dirname(os.path.abspath(__file__))
+        sw = json.load(open(os.path.join(here, "config.json")))["stage_cost_weight"]
+        centre = [float(a["base_w_step"]) / LAYER_REFERENCE["step"],
+                  float(a["base_w_rough"]) / LAYER_REFERENCE["roughness"],
+                  float(sw[0]), float(sw[2]), float(sw[3])]
+        dn, upd = float(a["tracking_decades_down"]), float(a["tracking_decades_up"])
+        down, up = [span, span, dn, dn, dn], [span, span, upd, upd, upd]
+    return {n: dict(centre=centre[j], lo=10.0 ** -down[j], hi=10.0 ** up[j])
+            for j, n in enumerate(names)}
 
 
-def per_round(by, rounds):
+def per_round(by, rounds, names):
     out = []
     for k in rounds:
         rs = by[k]
         ended = [r for r in rs if r["outcome"] != "round_end"]      # whole laps or failures
         d = np.array([float(r["decisions"]) for r in rs])
         wmean = lambda key: float(np.exp((d * np.log([float(r[key]) for r in rs])).sum() / d.sum()))
+        # The control rate leaves out episodes shorter than 1 s: one cut by the round's end
+        # right after its restart has time ~0 and an absurd rate (1e9 Hz in Log/64).
+        timed = [r for r in rs if float(r["time"]) >= 1.0] or rs
+        d_hz = np.array([float(r["decisions"]) for r in timed])
         out.append(dict(
             round=k, laps=len(ended),
             ret=np.mean([float(r["return"]) for r in ended]) if ended else np.nan,
             finished=100.0 * np.mean([r["outcome"] == "finished" for r in ended]) if ended else np.nan,
             failed=100.0 * np.mean([r["outcome"] in FAIL for r in ended]) if ended else np.nan,
-            w_obs=wmean("w_obs_mean"), w_rough=wmean("w_rough_mean"),
-            hz=float((d * np.array([float(r["hz"]) for r in rs])).sum() / d.sum())))
+            **{f"w_{n}": wmean(f"w_{n}_mean") for n in names},
+            hz=float((d_hz * np.array([float(r["hz"]) for r in timed])).sum() / d_hz.sum())))
     return out
 
 
@@ -81,8 +104,9 @@ def style(ax, title):
 
 def plot(run_dir, out):
     by, rounds = load(run_dir)
-    pr = per_round(by, rounds)
-    rng = weight_range(run_dir)
+    names = weight_names(by)
+    pr = per_round(by, rounds, names)
+    info = weight_info(run_dir, names)
     x = [p["round"] for p in pr]
     line = dict(linewidth=2, marker="o", markersize=4)
     fig, axs = plt.subplots(5, 1, figsize=(7.5, 11), sharex=True)
@@ -99,19 +123,28 @@ def plot(run_dir, out):
     axs[1].set_ylim(-5, 105)
     axs[1].legend(frameon=False, fontsize=8, labelcolor=INK2, loc="center right")
 
-    for ax, key, title, r in ((axs[2], "w_obs", "(c) obstacle weight w_obs (log scale)", rng[0]),
-                              (axs[3], "w_rough", "(d) roughness weight w_rough (log scale)", rng[1])):
+    colours = [BLUE, ORANGE, "#2a9d8f"]
+    groups = ((axs[2], names[:2], "(c) layer weights per their centre (log scale)"),
+              (axs[3], names[2:], "(d) tracking weights per their centre (log scale)"))
+    for ax, group, title in groups:
         style(ax, title)
+        if not group:
+            ax.text(0.5, 0.5, "not set by this run (before Log/60)", transform=ax.transAxes,
+                    ha="center", va="center", color=INK2, fontsize=9)
+            continue
         ax.set_yscale("log")
-        ax.plot(x, [p[key] for p in pr], color=BLUE, **line)
-        num = lambda v: f"{v:.0f}" if v >= 100 else f"{v:.3g}"
-        for y, txt, ls in ((r["start"], f"start {num(r['start'])}", "--"),
-                           (r["lo"], f"range end {num(r['lo'])}", ":"),
-                           (r["hi"], f"range end {num(r['hi'])}", ":")):
+        for j, n in enumerate(group):
+            c = info[n]["centre"]
+            ax.plot(x, [p[f"w_{n}"] / c for p in pr], color=colours[j % len(colours)],
+                    label=f"{n} (centre {c:g})", **line)
+        lo, hi = min(info[n]["lo"] for n in group), max(info[n]["hi"] for n in group)
+        for y, txt, ls in ((1.0, "centre", "--"), (lo, f"range end x{lo:g}", ":"),
+                           (hi, f"range end x{hi:g}", ":")):
             ax.axhline(y, color=GREY, linewidth=1, linestyle=ls)
             ax.annotate(txt, (1.0, y), xycoords=("axes fraction", "data"), xytext=(4, 0),
                         textcoords="offset points", va="center", fontsize=7, color=INK2)
-        ax.set_ylim(r["lo"] / 1.4, r["hi"] * 1.4)
+        ax.set_ylim(lo / 1.4, hi * 1.4)
+        ax.legend(frameon=False, fontsize=8, labelcolor=INK2, loc="lower left", ncol=len(group))
 
     style(axs[4], "(e) control rate [Hz] (25 = full rate)")
     axs[4].plot(x, [p["hz"] for p in pr], color=BLUE, **line)
@@ -119,10 +152,11 @@ def plot(run_dir, out):
     fig.tight_layout(rect=(0, 0, 0.9, 0.97))
     fig.savefig(out, dpi=130)
     print(f"{'round':>5} {'laps':>4} {'return':>7} {'finished':>8} {'failed':>6} "
-          f"{'w_obs':>7} {'w_rough':>7} {'Hz':>5}")
+          + " ".join(f"{n:>8}" for n in names) + f" {'Hz':>5}")
     for p in pr:
         print(f"{p['round']:5d} {p['laps']:4d} {p['ret']:7.2f} {p['finished']:7.0f}% "
-              f"{p['failed']:5.0f}% {p['w_obs']:7.1f} {p['w_rough']:7.3f} {p['hz']:5.1f}")
+              f"{p['failed']:5.0f}% " + " ".join(f"{p[f'w_{n}']:8.3g}" for n in names)
+              + f" {p['hz']:5.1f}")
     print(f"-> {out}")
 
 

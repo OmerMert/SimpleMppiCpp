@@ -196,7 +196,9 @@ __global__ void mppi_rollout_kernel(
     const float* obstacle_costmap, int obs_rows, int obs_cols,
     float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
     const float* roughness, int rough_rows, int rough_cols,
-    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight
+    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
+    int obs_speed_scaled,
+    float rough_min_speed, float rough_min_speed_weight
 ) {
 
     int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -284,7 +286,9 @@ __global__ void mppi_rollout_kernel(
         if (obstacle_costmap_weight > 0.0f) {
             float obs_cost = sample_grid(x, y, obstacle_costmap, obs_rows, obs_cols,
                                          obs_res, obs_x_min, obs_y_min);
-            stage_cost += obstacle_costmap_weight * obs_cost;
+            // x v^2 for the elevation map's step layer (Log/60): like the roughness layer,
+            // a prediction of the vertical acceleration a_z = kappa v^2 of crossing a step.
+            stage_cost += obstacle_costmap_weight * obs_cost * (obs_speed_scaled ? v * v : 1.0f);
         }
 
         // Terrain roughness layer, a soft cost scaled by v^2 (ported from the offroad
@@ -295,6 +299,14 @@ __global__ void mppi_rollout_kernel(
             float rough = sample_grid(x, y, roughness, rough_rows, rough_cols,
                                       rough_res, rough_x_min, rough_y_min);
             stage_cost += roughness_weight * rough * v * v;
+            // Minimum speed on rough ground (Log/64). With a high roughness weight or a low
+            // speed weight the v^2 cost above makes a crawl the cheapest plan, and the model
+            // has no slopes, so in BeamNG the car then stops on the first bump (Log/62). A
+            // fixed weight, not one PPO sets, keeps the plan above rough_min_speed.
+            if (rough_min_speed_weight > 0.0f && rough > 0.0f && v < rough_min_speed) {
+                float dv = rough_min_speed - v;
+                stage_cost += rough_min_speed_weight * dv * dv;
+            }
         }
 
 
@@ -352,7 +364,9 @@ extern "C" void launch_mppi_gpu(
     const float* h_obstacle_costmap, int obs_rows, int obs_cols,
     float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
     const float* h_roughness, int rough_rows, int rough_cols,
-    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight
+    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
+    int obs_speed_scaled,
+    float rough_min_speed, float rough_min_speed_weight
 ) {
     float *d_state, *d_u, *d_noise, *d_path, *d_costs;
     Obstacle *d_obs;
@@ -409,7 +423,9 @@ extern "C" void launch_mppi_gpu(
         use_obstacle_costmap ? obstacle_costmap_weight : 0.0f,
         d_rough, rough_rows, rough_cols,
         rough_res, rough_x_min, rough_y_min,
-        use_roughness ? roughness_weight : 0.0f
+        use_roughness ? roughness_weight : 0.0f,
+        obs_speed_scaled,
+        rough_min_speed, rough_min_speed_weight
     );
 
 

@@ -33,7 +33,7 @@ import rl_settings
 from beamng_rl_env import N_CARS, BeamNGVecEnv, to_weights
 from rl_scenarios import load_tracks
 from rl_settings import RL
-from rl_task import WORK_DIR
+from rl_task import W_NAMES, WORK_DIR
 
 
 class PauseForUpdates(BaseCallback):
@@ -59,7 +59,7 @@ class Progress(BaseCallback):
 
     def __init__(self, benv, path, window=40):
         super().__init__()
-        self.benv, self.path, self.window, self.t0 = benv, path, window, time.time()
+        self.benv, self.path, self.window, self.t0 = benv, path, window, time.monotonic()
 
     def _on_step(self):
         return True
@@ -70,12 +70,13 @@ class Progress(BaseCallback):
             return
         done = [r for r in rec if r["outcome"] != "round_end"]
         fin = np.mean([r["outcome"] == "finished" for r in done]) if done else float("nan")
-        line = (f"[{self.num_timesteps:7d} decisions | {(time.time() - self.t0) / 60:6.1f} min | "
+        line = (f"[{self.num_timesteps:7d} decisions | {(time.monotonic() - self.t0) / 60:6.1f} min | "
                 f"round {self.benv.round} | {len(self.benv.recent)} recent episodes] "
                 f"last {len(rec)}: finished {100 * fin:.0f}% | return "
                 f"{np.mean([r['return'] for r in done]) if done else float('nan'):7.2f} | "
-                f"w_obs {np.mean([r['w_obs_mean'] for r in rec]):6.1f} | "
-                f"w_rough {np.mean([r['w_rough_mean'] for r in rec]):5.2f}")
+                "weights " + "/".join(
+                    f"{np.exp(np.mean(np.log([r[f'w_{n}_mean'] for r in rec]))):.3g}"
+                    for n in W_NAMES))
         print(line, flush=True)
         with open(self.path, "a") as f:
             f.write(line + "\n")
@@ -101,9 +102,11 @@ def main():
     w0 = to_weights(start)
     sde_text = f"every {D['sde_freq']} decisions" if sde else "off"
     where = (f"track {tracks[0]['name']}" if len(tracks) == 1 else
-             f"{len(tracks)} tracks ({args.track}), 8 different ones per round")
+             f"{len(tracks)} tracks ({args.track}), "
+             + (f"{N_CARS} different ones per round" if len(tracks) >= N_CARS else
+                f"{N_CARS} per round drawn with repeats"))
     print(f"[train_beamng] {N_CARS} cars on {where}, {D['steps']} decisions, "
-          f"start {w0[0]:.3g}/{w0[1]:.3g}, gSDE {sde_text}, "
+          f"start {'/'.join(f'{x:.3g}' for x in w0)} ({'/'.join(W_NAMES)}), gSDE {sde_text}, "
           f"rate input {'on' if D['obs_hz'] else 'off'}, settings {rl_settings.PATH} "
           f"-> {run_dir}", flush=True)
     benv = BeamNGVecEnv(run_dir, tracks, round_s=D["round_s"], start_action=start,

@@ -184,19 +184,107 @@ class ScenarioGenerator:
             layer = np.maximum(layer, obstacle_value(np.hypot(self.gx - ox, self.gy - oy) - r))
         return layer
 
-    def roughness_layer(self, zones):
-        return roughness_value(self.gx, self.gy, zones)
+    def roughness_layer(self, zones, features=()):
+        """Roughness layer, times roughness_fade: 0 under a curb or block (a flat top covers
+        the bumps) and rising to full within FEATURE_FADE_M of it. Without features exactly
+        as before Log/58."""
+        layer = roughness_value(self.gx, self.gy, zones)
+        if features:
+            layer = layer * self.roughness_fade(self.gx, self.gy, features)
+        return layer
 
-    def write(self, scenario, out_dir, ref_path_file=None):
-        """Writes scenario.json + both layer CSVs for the C++ server; returns the dir."""
+    # --- elevation (Log/58) -----------------------------------------------------------------
+    def path_coords(self, x, y):
+        """Arc length s [m] and left offset d [m] of points x, y: the nearest path point's s,
+        and the distance from it along its left normal."""
+        x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+        pts = np.stack([x.ravel(), y.ravel()], axis=1)
+        P = self.path[:, :2]
+        idx = np.empty(len(pts), dtype=int)
+        for a in range(0, len(pts), 1024):                 # ~10 MB per chunk
+            d2 = ((pts[a:a + 1024, None, :] - P[None, :, :]) ** 2).sum(axis=2)
+            idx[a:a + 1024] = d2.argmin(axis=1)
+        d = ((pts - P[idx]) * self.normals[idx]).sum(axis=1)
+        return self.s[idx].reshape(x.shape), d.reshape(x.shape)
+
+    def features_at(self, x, y, features):
+        """For points x, y: the highest feature top there (0 if none) and the distance [m]
+        to the nearest feature's footprint (0 inside; inf without features)."""
+        x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+        top, dist = np.zeros(x.shape), np.full(x.shape, np.inf)
+        curbs = [f for f in features if f["type"] == "curb"]
+        if curbs:
+            s, d = self.path_coords(x, y)
+            for f in curbs:
+                ds = np.maximum(np.maximum(f["s"][0] - s, s - f["s"][1]), 0.0)
+                dd = np.maximum(np.abs(d - f["offset"]) - 0.5 * f["width"], 0.0)
+                h = np.hypot(ds, dd)
+                top = np.where(h <= 0.0, np.maximum(top, f["height"]), top)
+                dist = np.minimum(dist, h)
+        for f in features:
+            if f["type"] == "block":
+                h = np.maximum(np.hypot(x - f["x"], y - f["y"]) - f["r"], 0.0)
+                top = np.where(h <= 0.0, np.maximum(top, f["height"]), top)
+                dist = np.minimum(dist, h)
+        return top, dist
+
+    def roughness_fade(self, x, y, features):
+        """Scale of the bumps at x, y: 0 on a feature, a smooth rise to 1 over FEATURE_FADE_M
+        beside it (like a road's edge), 1 farther away. It keeps the step at a curb's edge
+        at the curb's height wherever the bumps are (Log/58)."""
+        return fade_from_distance(self.features_at(x, y, features)[1])
+
+    def elevation(self, x, y, features=(), obstacles=()):
+        """The elevation map at points x, y [m above the base ground]: the highest feature
+        top there, 0 elsewhere. features: the track's "elevation" list (see
+        check_elevation); obstacles: [x, y, r] circles, OBSTACLE_HEIGHT tall."""
+        z, _ = self.features_at(x, y, features)
+        for (ox, oy, r) in obstacles:
+            z = np.where(np.hypot(x - ox, y - oy) <= r, np.maximum(z, OBSTACLE_HEIGHT), z)
+        return z
+
+    def elevation_layer(self, features=(), obstacles=()):
+        return self.elevation(self.gx, self.gy, features, obstacles)
+
+    def step_layer(self, features=(), obstacles=()):
+        """The elevation map as a cost layer (Log/60): at every cell the largest height
+        difference h to its 8 neighbours (0.5 m apart), capped at STEP_CAP, read as the
+        vertical-acceleration coefficient of driving over it, kappa = h / STEP_RUN^2 [1/m],
+        in units of the TOK bump (KAPPA_REF) like the roughness layer. A cost
+        w * layer * v^2 then predicts a_z = kappa v^2 for steps as the roughness layer does
+        for bumps, so both maps share one scale. 0 on flat tops and flat ground."""
+        E = self.elevation_layer(features, obstacles)
+        P = np.pad(E, 1, mode="edge")
+        rows, cols = E.shape
+        h = np.zeros_like(E)
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if di or dj:
+                    h = np.maximum(h, np.abs(E - P[1 + di:1 + di + rows, 1 + dj:1 + dj + cols]))
+        return np.minimum(h, STEP_CAP) / STEP_RUN ** 2 / KAPPA_REF
+
+    def write(self, scenario, out_dir, ref_path_file=None, first_layer="step"):
+        """Writes scenario.json + both layer CSVs for the C++ server; returns the dir.
+
+        first_layer: what goes into the C++ "obstacle layer" slot. "step" (since Log/60) = the
+        elevation map's step layer, its cost x v^2 (scenario.json obstacle_layer_speed_scaled);
+        "obstacle" = the old obstacle layer of Log/22-59, cost without v (the stall tests)."""
         os.makedirs(out_dir, exist_ok=True)
         obs_file = os.path.join(out_dir, "obstacle_layer.csv")
         rough_file = os.path.join(out_dir, "roughness_layer.csv")
+        features = scenario.get("elevation", [])          # curbs and low blocks cover the bumps
+        if first_layer == "step":
+            first = self.step_layer(features, scenario["obstacles"])
+        elif first_layer == "obstacle":
+            first = self.obstacle_layer(scenario["obstacles"])
+        else:
+            raise ValueError(f"first_layer must be 'step' or 'obstacle', not {first_layer!r}")
         # 4 decimals suit today's layer scale (0..1, rho up to ~8): rounding <= 0.1 %. A layer
         # written on a much smaller scale (e.g. raw kappa, ~0.05) loses up to ~2 % to it;
         # give it more decimals then (Log/55).
-        np.savetxt(obs_file, self.obstacle_layer(scenario["obstacles"]), fmt="%.4f", delimiter=",")
-        np.savetxt(rough_file, self.roughness_layer(scenario["roughness"]), fmt="%.4f", delimiter=",")
+        np.savetxt(obs_file, first, fmt="%.4f", delimiter=",")
+        np.savetxt(rough_file, self.roughness_layer(scenario["roughness"], features), fmt="%.4f",
+                   delimiter=",")
         meta = {"obstacles": scenario["obstacles"],
                 "roughness_zones": scenario["roughness"],
                 "grid": {"res": GRID_RES, "x_min": self.x_min, "y_min": self.y_min,
@@ -205,7 +293,11 @@ class ScenarioGenerator:
                 "roughness_layer_file": rough_file.replace("\\", "/"),
                 # The layer value of the reference situation, i.e. the scale the layer
                 # weights refer to (LAYER_REFERENCE below). The C++ ignores it.
-                "layer_reference": dict(LAYER_REFERENCE)}
+                "layer_reference": dict(LAYER_REFERENCE),
+                "first_layer": first_layer,                   # for the record
+                "obstacle_layer_speed_scaled": first_layer == "step"}
+        if features:                                      # for the record; the C++ ignores it
+            meta["elevation"] = features
         if ref_path_file:
             meta["ref_path_file"] = ref_path_file
         if "mppi_seed" in scenario:
@@ -233,6 +325,62 @@ def kappa_field(x, y, zones):
     return k
 
 
+# --- elevation map (Log/58) -------------------------------------------------------------------
+# The second map next to the roughness map: heights. A track file's optional "elevation" list
+# holds features with flat tops, measured from the base ground (z = 0):
+#   {"type": "curb", "s": [s0, s1], "offset": d, "width": w, "height": h}
+#       a strip along the reference path from arc length s0 to s1, its middle d metres to
+#       the left of the path (negative: right), w wide, h high;
+#   {"type": "block", "x": x, "y": y, "r": r, "height": h}
+#       a round block of radius r.
+# A feature lower than about the wheel's reach can be driven over; the impassable obstacles
+# stay in the track's "obstacles" list ([x, y, r]): in the elevation map they are
+# OBSTACLE_HEIGHT tall, in BeamNG the cylinders of that height, and the controller's CBF
+# avoids them. Where a feature stands it covers the bumps of the roughness map, and beside it
+# the bumps fade in over FEATURE_FADE_M, so the step at its edge is its height wherever the
+# bumps are (without the fade a 15 cm curb beside 0.3 m bumps made steps of 13-40 cm).
+OBSTACLE_HEIGHT = 2.0              # the BeamNG obstacle cylinders (beamng_cars) are 2 m tall
+FEATURE_FADE_M = 0.5               # one terrain cell of BeamNG's heightmap
+STEP_RUN = 0.5                     # a step rises over one terrain cell in BeamNG (step_layer)
+STEP_CAP = 0.3                     # higher steps are walls: the impassable obstacles' CBF handles them
+FEATURE_KEYS = {"curb": ("s", "offset", "width", "height"), "block": ("x", "y", "r", "height")}
+
+
+def dilate(layer, cells=1):
+    """The largest value within `cells` cells (a square), for the RL observation of thin
+    layers: the step layer is non-zero only on a ~1 m band at an edge, which samples 1 m apart
+    can miss depending on how the grid falls (Log/62). The MPPI keeps the undilated layer."""
+    P = np.pad(layer, cells, mode="edge")
+    rows, cols = layer.shape
+    out = layer.copy()
+    for di in range(-cells, cells + 1):
+        for dj in range(-cells, cells + 1):
+            out = np.maximum(out, P[cells + di:cells + di + rows, cells + dj:cells + dj + cols])
+    return out
+
+
+def fade_from_distance(dist):
+    """Bump scale at a distance from the nearest feature: smoothstep from 0 on it to 1 at
+    FEATURE_FADE_M (ScenarioGenerator.roughness_fade, beamng_cars.ground_height_np)."""
+    t = np.clip(np.asarray(dist, dtype=float) / FEATURE_FADE_M, 0.0, 1.0)
+    return t * t * (3.0 - 2.0 * t)
+
+
+def check_elevation(features):
+    """Stops with a clear message on a malformed "elevation" entry of a track file."""
+    for i, f in enumerate(features):
+        keys = FEATURE_KEYS.get(f.get("type"))
+        if keys is None:
+            raise ValueError(f"elevation[{i}]: type must be one of {sorted(FEATURE_KEYS)}: {f}")
+        missing = [k for k in keys if k not in f]
+        if missing:
+            raise ValueError(f"elevation[{i}] ({f['type']}): missing {missing}: {f}")
+        if f["type"] == "curb" and not (len(f["s"]) == 2 and f["s"][0] < f["s"][1]):
+            raise ValueError(f"elevation[{i}] (curb): s must be [s0, s1] with s0 < s1: {f}")
+        if f["height"] <= 0.0:
+            raise ValueError(f"elevation[{i}]: height must be > 0: {f}")
+
+
 def obstacle_value(h):
     """Obstacle layer value at distance h [m] from an obstacle's surface: 1 inside (h <= 0),
     exp(-OBS_DECAY h) up to OBS_INFLUENCE, 0 beyond."""
@@ -252,8 +400,11 @@ def roughness_value(x, y, zones):
 # smaller) moves the centre with it; a rougher map (bigger values on the same scale) does not.
 # Computed from the layer formulas above, so it follows any change to them (Log/55).
 REFERENCE_ZONE = (0.0, 0.0, 1000.0, 0.25, 10.0)
+# The step layer (Log/60) is written in KAPPA_REF units like the roughness layer: a step whose
+# vertical-acceleration coefficient h / STEP_RUN^2 equals the TOK bump's reads 1.
 LAYER_REFERENCE = {"obstacle": float(obstacle_value(np.array(0.0))),
-                   "roughness": float(roughness_value(0.0, 0.0, [REFERENCE_ZONE]))}
+                   "roughness": float(roughness_value(0.0, 0.0, [REFERENCE_ZONE])),
+                   "step": 1.0}
 
 
 def kappa_at(x, y, zones):
@@ -290,7 +441,8 @@ def track_path(track):
 
 def load_track(track):
     """The track file (see track_path) as a dict: name, obstacles [[x, y, r]], roughness
-    [[x, y, R, A, wavelength]], mppi_seed (the MPPI's sampling-noise seed), file."""
+    [[x, y, R, A, wavelength]], mppi_seed (the MPPI's sampling-noise seed), file, and
+    optionally elevation (curbs and low blocks, see check_elevation; Log/58)."""
     path = track_path(track)
     if not os.path.exists(path):
         raise FileNotFoundError(f"no track file {path}; write one from a layout seed with "
@@ -298,6 +450,7 @@ def load_track(track):
     with open(path, encoding="utf-8") as f:
         t = json.load(f)
     t.setdefault("name", os.path.splitext(os.path.basename(path))[0])
+    check_elevation(t.get("elevation", []))            # optional; curbs and low blocks (Log/58)
     t["file"] = path
     return t
 
@@ -318,7 +471,7 @@ def write_track(path, track):
     """A track dict as JSON, one obstacle or zone per line."""
     rows = []
     for k, v in track.items():
-        if k in ("obstacles", "roughness") and v:
+        if k in ("obstacles", "roughness", "elevation") and v:
             items = ",\n".join("    " + json.dumps(x) for x in v)
             rows.append(f"  {json.dumps(k)}: [\n{items}\n  ]")
         else:

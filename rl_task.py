@@ -1,14 +1,15 @@
 """rl_task.py - the RL weight task: what the agent controls, what it is paid, the MPPI protocol.
 
-The agent does not drive. Every DECISION_STEPS control steps (0.5 s) it sets two weights,
-one for the obstacle layer and one for the roughness layer, and our C++/CUDA MPPI drives
-with them. beamng_rl_env.py runs the task in BeamNG (8 cars, real time); kinematic_sim.py
+The agent does not drive. Every DECISION_STEPS control steps (0.5 s) it sets five weights
+(W_NAMES, Log/60): the step layer of the elevation map, the roughness layer, and the MPPI's
+tracking weights for position (x and y), heading and speed (the terminal cost takes the same
+values), and our C++/CUDA MPPI drives with them. beamng_rl_env.py runs the task in BeamNG (8 cars, real time); kinematic_sim.py
 drives the same MPPI on a kinematic plant for the stall tests (stall_test.py).
 
 Controller: MppiCpp.exe in server mode (main.cpp), over UDP:
   -> ResetPacket        "ii256s"     load scenario.json from a directory, restart MPPI
   <- ControlPacket      "ddddi"      reset = 2 when loaded
-  -> StateWeightsPacket "dddddii4d"  state + [w_obstacle, w_roughness, 0, 0]
+  -> StateWeightsPacket "dddddii8d"  state + [w_step, w_rough, w_position, w_yaw, w_speed, 0, 0, 0]
   <- ControlPacket      "ddddi"      steer, accel, solve_ms
 
 Reward per control step (dt = 0.05 s):
@@ -51,7 +52,7 @@ CFG, PATH = load_cfg()
 S_PATH, NORMALS, N_PATH = path_arclength(PATH), path_normals(PATH), len(PATH)
 DT = float(CFG["delta_t"])         # 0.05 s
 
-STATE_W_FMT = "dddddii4d"          # StateWeightsPacket, 80 bytes
+STATE_W_FMT = "dddddii8d"          # StateWeightsPacket, 112 bytes (80, 4 weights, until Log/60)
 STATE_FMT = "dddddi"               # StatePacket, 44 bytes (shutdown)
 CTRL_FMT = "ddddi"                 # ControlPacket, 36 bytes
 RESET_FMT = "ii256s"               # ResetPacket, 264 bytes
@@ -60,14 +61,40 @@ RESET_MAGIC = 0x31545352
 DECISION_STEPS = int(RL["timing"]["decision_steps"])         # control steps per RL decision
 MAX_CONTROL_STEPS = int(RL["episode"]["max_control_steps"])  # episode time limit
 
-# The layer weights at action 0, per unit of each layer's reference value (Log/55): the cost
-# at an obstacle's surface (100) and per (m/s)^2 inside the TOK paper's bump (1); found by the
-# kinematic grid search (Log/23). The centre actually used, W_CENTER, divides them by the
-# layers' reference values (rl_scenarios.LAYER_REFERENCE; both 1 on today's layer scale), so a
-# layer written on another scale moves the centre with it.
+# The five weights (Log/60) and the action that sets them: weight = centre x 10^(d x a) for
+# the action a in [-1, 1], with d = the decades down (a < 0) or up (a > 0).
+#   step, rough: the two cost layers, both in the TOK bump's vertical-acceleration units, so
+#     both centres are base_w per layer reference value (Log/55; 1 / 1 today) and both span
+#     span_decades either way. Until Log/60 the first layer was the obstacle layer, centre 100.
+#   position, yaw, speed: the MPPI's tracking weights (stage cost; the terminal cost takes the
+#     same values, the user's choice). Centre = config.json stage_cost_weight, so action 0 is
+#     the controller as configured; down tracking_decades_down (the curb of Log/59 needs the
+#     position weight at ~x0.03, Log/60), up tracking_decades_up.
 _A = RL["action"]
-BASE_W_OBS, BASE_W_ROUGH = float(_A["base_w_obs"]), float(_A["base_w_rough"])
-W_CENTER = (BASE_W_OBS / LAYER_REFERENCE["obstacle"], BASE_W_ROUGH / LAYER_REFERENCE["roughness"])
+W_NAMES = ("step", "rough", "position", "yaw", "speed")
+N_W = len(W_NAMES)
+_SW = CFG["stage_cost_weight"]
+if _SW[0] != _SW[1]:
+    raise ValueError("config.json stage_cost_weight: x and y share one position weight (Log/60)")
+W_CENTER = np.array([float(_A.get("base_w_step", 1.0)) / LAYER_REFERENCE["step"],
+                     float(_A["base_w_rough"]) / LAYER_REFERENCE["roughness"],
+                     float(_SW[0]), float(_SW[2]), float(_SW[3])])
+_SPAN = float(_A["span_decades"])
+_TDN, _TUP = float(_A.get("tracking_decades_down", 2.0)), float(_A.get("tracking_decades_up", 1.0))
+DEC_DOWN = np.array([_SPAN, _SPAN, _TDN, _TDN, _TDN])
+DEC_UP = np.array([_SPAN, _SPAN, _TUP, _TUP, _TUP])
+
+
+def to_weights(a):
+    """Action (N_W numbers in [-1, 1]) -> the N_W weights."""
+    a = np.clip(np.asarray(a, dtype=float), -1.0, 1.0)
+    return W_CENTER * 10.0 ** (np.where(a < 0.0, DEC_DOWN, DEC_UP) * a)
+
+
+def to_action(w):
+    """The N_W weights -> the action that gives them (outside the range: beyond +-1)."""
+    lg = np.log10(np.maximum(np.asarray(w, dtype=float), 1e-12) / W_CENTER)
+    return np.where(lg < 0.0, lg / DEC_DOWN, lg / DEC_UP)
 
 # Reward coefficients
 _R = RL["reward"]

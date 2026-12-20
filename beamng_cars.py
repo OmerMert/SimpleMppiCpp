@@ -9,8 +9,8 @@ The BeamNG side of the RL environment (beamng_rl_env.py):
     loads a layout (scenario.json + layer CSVs); every control step sends the state and the
     two layer weights and gets steering and acceleration back (protocol: rl_task.py).
   * The scene: every car on its own copy of the oval on the tech_ground level (SLOTS,
-    rl_config.json beamng section), the obstacles as cylinders, the roughness zones as one
-    heightmap under all ovals.
+    rl_config.json beamng section), the obstacles as cylinders, the roughness zones and the
+    elevation features (curbs, low blocks; Log/58) as one heightmap under all ovals.
   * Realtime: a 50 fps limit like the bridge and the simulation on its own clock.
 
 Until Log/56 these parts lived in two measurement scripts, beamng_speed_test.py (Log/38) and
@@ -70,22 +70,24 @@ TER_DIR = os.path.join(BNG_USER, "current", TER_DIR_BNG)
 
 # ---------------------------------------------------------------- watchdog
 class Watchdog(threading.Thread):
-    """beamngpy requests have no timeout: kill everything if nothing moves for LIMIT s."""
+    """beamngpy requests have no timeout: kill everything if nothing moves for LIMIT s.
+    Measured on the monotonic clock: a wall-clock jump (the PC's clock jumped ~19 h forward on
+    2026-12-15, Log/69) made it kill a healthy BeamNG start."""
     LIMIT = 240
 
     def __init__(self):
         super().__init__(daemon=True)
-        self.last, self.what, self.bng, self.procs = time.time(), "start", None, []
+        self.last, self.what, self.bng, self.procs = time.monotonic(), "start", None, []
 
     def beat(self, what=None):
-        self.last = time.time()
+        self.last = time.monotonic()
         if what:
             self.what = what
 
     def run(self):
         while True:
             time.sleep(5)
-            if time.time() - self.last > self.LIMIT:
+            if time.monotonic() - self.last > self.LIMIT:
                 print(f"\n[WATCHDOG] no progress for {self.LIMIT} s during '{self.what}' "
                       "-> killing BeamNG and the MPPIs", flush=True)
                 for p in self.procs:
@@ -266,8 +268,8 @@ class Mppi:
         """Load a layout (scenario.json + layer CSVs); also waits out the CUDA start-up."""
         pkt = struct.pack(E.RESET_FMT, E.RESET_MAGIC, 0,
                           scn_dir.replace("\\", "/").encode()[:255])
-        end = time.time() + deadline_s
-        while time.time() < end:
+        end = time.monotonic() + deadline_s
+        while time.monotonic() < end:
             if self.proc.poll() is not None:
                 raise RuntimeError(f"MppiCpp on port {self.port_cpp} exited")
             self.sock.sendto(pkt, self.addr)
@@ -281,11 +283,13 @@ class Mppi:
         raise RuntimeError(f"MppiCpp on port {self.port_cpp} did not answer the ResetPacket")
 
     def solve(self, t, s, w):
-        """State s = (x, y, yaw, v) and weights w = (w_obs, w_rough) -> ControlPacket
+        """State s = (x, y, yaw, v) and the weights w (rl_task.W_NAMES: step and roughness
+        layer, tracking position, yaw, speed; or only the first two) -> ControlPacket
         (t, steer, accel, solve_ms, flag)."""
         x, y, yaw, v = s
-        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, 2,
-                                     w[0], w[1], 0.0, 0.0), self.addr)
+        w = [float(c) for c in w]
+        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, len(w),
+                                     *w, *[0.0] * (8 - len(w))), self.addr)
         return self._recv(10.0, lambda p: p[4] in (0, 1) and abs(p[0] - t) < 1e-9)
 
     def close(self):
@@ -331,25 +335,45 @@ def terrain_height_np(mx, my, zones):
     return z
 
 
-def build_heightmap_slots(zone_lists):
-    """One heightmap for all ovals, zone_lists[k] under oval k. Every cell takes the bumps
-    of its nearest oval, in that car's MPPI frame. None if no oval has a rough zone (flat
-    ground)."""
-    if not any(zone_lists):
+_PATH_GEN = []                     # a ScenarioGenerator on the reference path, made on first use
+
+
+def ground_height_np(mx, my, zones, features=()):
+    """The ground of one oval in its MPPI frame: the bumps of its rough zones, and where an
+    elevation feature (a curb or low block, Log/58) stands, its flat top instead; beside a
+    feature the bumps fade in (rl_scenarios.fade_from_distance), as the roughness layer the
+    MPPI gets. The impassable obstacles are not in it: they are the 2 m cylinders of
+    load_layout_scenario."""
+    h = terrain_height_np(mx, my, zones)
+    if features:
+        from rl_scenarios import ScenarioGenerator, fade_from_distance
+        if not _PATH_GEN:
+            _PATH_GEN.append(ScenarioGenerator(E.PATH))
+        top, dist = _PATH_GEN[0].features_at(mx, my, features)
+        h = np.where(top > 0.0, top, h * fade_from_distance(dist))
+    return h
+
+
+def build_heightmap_slots(zone_lists, feature_lists=None):
+    """One heightmap for all ovals: under oval k the ground of zone_lists[k] and
+    feature_lists[k] (ground_height_np). Every cell takes its nearest oval, in that car's
+    MPPI frame. None if no oval has a rough zone or a feature (flat ground)."""
+    feature_lists = feature_lists or [[] for _ in zone_lists]
+    if not any(zone_lists) and not any(feature_lists):
         return None
     w = -TER_HALF + np.arange(TER_N) * TER_RES
     H = np.zeros((TER_N, TER_N))
     slots = SLOTS[:N_CARS]
     centres = np.array([(x0 + 15.0, y0) for x0, y0 in slots])      # oval centres, world
     for k, (x0, y0) in enumerate(slots):
-        if not zone_lists[k]:
+        if not zone_lists[k] and not feature_lists[k]:
             continue
         i0, i1 = [int(np.clip((v + TER_HALF) / TER_RES, 0, TER_N)) for v in (x0 - 25, x0 + 55)]
         j0, j1 = [int(np.clip((v + TER_HALF) / TER_RES, 0, TER_N)) for v in (y0 - 55, y0 + 55)]
         WX, WY = np.meshgrid(w[i0:i1], w[j0:j1], indexing="ij")
         dk = (WX - centres[k, 0]) ** 2 + (WY - centres[k, 1]) ** 2
         dmin = np.min([(WX - cx) ** 2 + (WY - cy) ** 2 for cx, cy in centres], axis=0)
-        h = terrain_height_np(-(WY - y0), WX - x0, zone_lists[k])    # world -> MPPI frame
+        h = ground_height_np(-(WY - y0), WX - x0, zone_lists[k], feature_lists[k])  # MPPI frame
         H[i0:i1, j0:j1] = np.where(dk <= dmin, h, H[i0:i1, j0:j1])
     H = np.clip(H, -TER_ZCLAMP, TER_ZCLAMP)
     zmin, zmax = float(H.min()), float(H.max())

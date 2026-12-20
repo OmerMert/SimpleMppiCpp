@@ -1,0 +1,16 @@
+{
+  "name": "kaldirim_yolda",
+  "about": "Climb test for the elevation map (Log/58): as demo/kaldirim, but the 15 cm curb lies ON the path (centred on it, 3 m wide, s 70-84 m) inside the rough zone, so every car must drive up onto it and down again. Written by hand.",
+  "mppi_seed": 58,
+  "obstacles": [
+    [-26.926, 20.299, 1.012],
+    [-18.27, 2.751, 0.958]
+  ],
+  "roughness": [
+    [0.0, 30.0, 9.0, 0.3, 6.0]
+  ],
+  "elevation": [
+    {"type": "curb", "s": [70.0, 84.0], "offset": 0.0, "width": 3.0, "height": 0.15},
+    {"type": "block", "x": -8.0, "y": 0.0, "r": 0.7, "height": 0.08}
+  ]
+}
