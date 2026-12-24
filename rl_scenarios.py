@@ -3,11 +3,12 @@
 A layout is drawn from a seeded generator, so it is reproducible from its seed. Since
 Log/52 the RL training and evaluation drive TRACK FILES (data/beamng_rl/tracks/, written
 from generator seeds by `python rl_scenarios.py --seed N` or `--seed a:b --out <folder>`).
-Since Log/57 the training draws from a folder of them (tracks/train, 100 tracks) and the
-evaluation tests on another folder it never saw (tracks/test, 20 tracks); load_tracks reads
-a folder. The generator itself serves the track files, the stall tests' seeded cases and
-the older experiments (Log/22-50 drew a new layout per episode or round). A scenario produces three things
-from ONE description (make_beamng_scenario.py does the same for the BeamNG master):
+Since Log/57 the training draws from a folder of them (tracks/train) and the evaluation tests
+on another folder it never saw (tracks/test); load_tracks reads a folder. Both hold tracks of
+two profiles: genis (100 / 20) and, since Log/77, yama (100 / 20). The generator itself serves
+the track files, the stall tests' seeded cases and the older experiments (Log/22-50 drew a new
+layout per episode or round). A scenario produces three things from ONE description
+(make_beamng_scenario.py does the same for the BeamNG master):
   - obstacle circles      -> the MPPI hard collision check (and the BeamNG spawn)
   - obstacle layer grid   -> soft cost, exp(-decay * h) from the obstacle surface, 1 inside
   - roughness layer grid  -> soft cost, kappa(x, y) / KAPPA_REF (see below)
@@ -54,12 +55,26 @@ VEHICLE_HALF_W = 0.95
 # to Log/52, back here since the training drives a fixed track file.
 _GEN = {"n_obs": (2, 6), "r_obs": (0.8, 1.6), "edge_gap": (0.2, 1.6), "n_rough": (0, 3),
         "R_rough": (6.0, 15.0), "A_rough": (0.05, 0.4), "wl_rough": (6.0, 14.0),
-        "min_spacing": 9.0, "start_clear": 12.0, "max_escape": 0.7, "max_escape_outside": 0.25}
+        "min_spacing": 9.0, "start_clear": 12.0, "max_escape": 0.7, "max_escape_outside": 0.25,
+        # very rough patches on the road (_sample_patches): how many, the steepest slope of
+        # their bumps on the road's middle [m/m] and the largest height A [m] allowed for it,
+        # zone radius R [m], wavelength [m], offset of the patch's middle from the road's [m],
+        # zones in a row
+        "n_patch": (0, 0), "slope_patch": (0.2, 0.7), "A_patch_max": 0.9, "R_patch": (2.5, 3.5),
+        "wl_patch": (3.0, 4.0), "off_patch": (0.3, 1.8), "len_patch": (1, 3)}
 
 # Named changes to the defaults. genis = wider terrain: always 1-3 rough zones, bumps up to
 # 0.5 m high and down to 5 m long (Log/42); track 2014 and the BeamNG runs use it.
+# yama = genis plus 1-2 very rough patches on the road with smooth ground beside them.
 PROFILES = {"default": {},
-            "genis": {"n_rough": (1, 3), "A_rough": (0.05, 0.5), "wl_rough": (5.0, 14.0)}}
+            "genis": {"n_rough": (1, 3), "A_rough": (0.05, 0.5), "wl_rough": (5.0, 14.0)},
+            "yama": {"n_rough": (0, 2), "A_rough": (0.05, 0.5), "wl_rough": (5.0, 14.0),
+                     "n_patch": (1, 2)}}
+
+# The way past a patch (ScenarioGenerator._way_beside): a car driving BESIDE_M from the road's
+# middle on the free side, its wheels WHEEL_HALF to either side, meets no slope above
+# BESIDE_SLOPE [m/m]. A rule for building tracks only; the car is never told about it.
+BESIDE_M, WHEEL_HALF, BESIDE_SLOPE = 2.0, 0.8, 0.15
 
 
 def path_arclength(path):
@@ -108,7 +123,11 @@ class ScenarioGenerator:
                  edge_gap=_GEN["edge_gap"], n_rough=_GEN["n_rough"], R_rough=_GEN["R_rough"],
                  A_rough=_GEN["A_rough"], wl_rough=_GEN["wl_rough"],
                  min_spacing=_GEN["min_spacing"], start_clear=_GEN["start_clear"],
-                 max_escape=_GEN["max_escape"], max_escape_outside=_GEN["max_escape_outside"]):
+                 max_escape=_GEN["max_escape"], max_escape_outside=_GEN["max_escape_outside"],
+                 n_patch=_GEN["n_patch"], slope_patch=_GEN["slope_patch"],
+                 A_patch_max=_GEN["A_patch_max"], R_patch=_GEN["R_patch"],
+                 wl_patch=_GEN["wl_patch"], off_patch=_GEN["off_patch"],
+                 len_patch=_GEN["len_patch"]):
         self.path = path
         self.s = path_arclength(path)
         self.normals = path_normals(path)
@@ -119,6 +138,9 @@ class ScenarioGenerator:
         self.n_rough, self.R_rough = n_rough, R_rough
         self.A_rough, self.wl_rough = A_rough, wl_rough
         self.min_spacing, self.start_clear = min_spacing, start_clear
+        self.n_patch, self.slope_patch, self.A_patch_max = n_patch, slope_patch, A_patch_max
+        self.R_patch, self.wl_patch = R_patch, wl_patch
+        self.off_patch, self.len_patch = off_patch, len_patch
 
         xs, ys = path[:, 0], path[:, 1]
         self.x_min = float(xs.min() - GRID_MARGIN)
@@ -136,16 +158,18 @@ class ScenarioGenerator:
         return float(p[0]), float(p[1])
 
     def sample(self, rng):
-        """One random scenario: {'obstacles': [[x,y,r]], 'roughness': [[x,y,R,A,wl]]}."""
+        """One random scenario: {'obstacles': [[x,y,r]], 'roughness': [[x,y,R,A,wl]]}. The
+        zones of the patches, if the profile has any, come first in 'roughness'."""
+        patches = self._sample_patches(rng) if self.n_patch[1] else []
         obstacles = []
         n = int(rng.integers(self.n_obs[0], self.n_obs[1] + 1))
         s_free = (self.start_clear, self.length - 6.0)
-        taken = []
+        taken = [(p["s"], p["half"] + self.min_spacing) for p in patches]    # (s, distance)
         for _ in range(200):
             if len(obstacles) >= n:
                 break
             s = rng.uniform(*s_free)
-            if any(abs(s - t) < self.min_spacing for t in taken):
+            if any(abs(s - t) < m for t, m in taken):
                 continue
             r = rng.uniform(*self.r_obs)
             side = rng.choice([-1.0, 1.0])
@@ -165,17 +189,61 @@ class ScenarioGenerator:
             if far.any() and d_path[far].min() < 3.0:
                 continue
             obstacles.append([round(x, 3), round(y, 3), round(r, 3)])
-            taken.append(s)
+            taken.append((s, self.min_spacing))
 
-        rough = []
+        rough = [z for p in patches for z in p["zones"]]
         for _ in range(int(rng.integers(self.n_rough[0], self.n_rough[1] + 1))):
             s = rng.uniform(0.0, self.length)
             x, y = self._point_at(s, rng.uniform(-3.0, 3.0))
-            rough.append([round(x, 3), round(y, 3),
-                          round(rng.uniform(*self.R_rough), 3),
-                          round(rng.uniform(*self.A_rough), 3),
-                          round(rng.uniform(*self.wl_rough), 3)])
+            zone = [round(x, 3), round(y, 3),
+                    round(rng.uniform(*self.R_rough), 3),
+                    round(rng.uniform(*self.A_rough), 3),
+                    round(rng.uniform(*self.wl_rough), 3)]
+            if all(self._way_beside(p, rough + [zone]) for p in patches):
+                rough.append(zone)
         return {"obstacles": obstacles, "roughness": rough}
+
+    def _sample_patches(self, rng):
+        """Very rough patches on the road, each with smooth ground beside it.
+
+        A patch is a row of zones along the road, one radius apart (their windows then add up
+        to 1 between the centres), with its middle off the road's to one side; the other side is
+        the way past it. How steep its bumps are on the road is drawn from a wide range, from
+        driveable to not (Log/75: the MPPI with its default weights crossed 0.31 and got stuck
+        at 0.42), and nothing in the track says which: the car has to find out by driving."""
+        patches = []
+        for _ in range(int(rng.integers(self.n_patch[0], self.n_patch[1] + 1))):
+            slope = rng.uniform(*self.slope_patch)
+            for _ in range(200):
+                R, wl = round(rng.uniform(*self.R_patch), 3), round(rng.uniform(*self.wl_patch), 3)
+                n = int(rng.integers(self.len_patch[0], self.len_patch[1] + 1))
+                half = 0.5 * (n + 1) * R                     # half its length along the road
+                s = rng.uniform(self.start_clear + half, self.length - 6.0 - half)
+                side = rng.choice([-1.0, 1.0])
+                off = rng.uniform(*self.off_patch)
+                A = round(slope * wl / (math.pi * _window(off, R)), 3)    # slope = pi A window / wl
+                if A > self.A_patch_max or any(abs(s - p["s"]) < half + p["half"] + 2.0 * self.min_spacing
+                                               for p in patches):
+                    continue
+                zones = []
+                for i in range(n):
+                    x, y = self._point_at(s + (i - 0.5 * (n - 1)) * R, side * off)
+                    zones.append([round(x, 3), round(y, 3), R, A, wl])
+                patch = {"s": s, "half": half, "free_side": -side, "zones": zones}
+                if self._way_beside(patch, zones):
+                    patches.append(patch)
+                    break
+        return patches
+
+    def _way_beside(self, patch, zones):
+        """Is the ground on the patch's free side smooth enough to drive past it (BESIDE_*)?"""
+        s = np.arange(patch["s"] - patch["half"], patch["s"] + patch["half"], GRID_RES)
+        i = np.clip(np.searchsorted(self.s, s), 0, len(self.path) - 1)
+        worst = 0.0
+        for lateral in (BESIDE_M - WHEEL_HALF, BESIDE_M, BESIDE_M + WHEEL_HALF):
+            pts = self.path[i, :2] + patch["free_side"] * lateral * self.normals[i]
+            worst = max(worst, float(kappa_field(pts[:, 0], pts[:, 1], zones, order=1).max()))
+        return worst <= BESIDE_SLOPE
 
     # --- layers -------------------------------------------------------------------------
     def obstacle_layer(self, obstacles):
@@ -307,8 +375,9 @@ class ScenarioGenerator:
         return out_dir
 
 
-def kappa_field(x, y, zones):
-    """Vertical-acceleration coefficient kappa [1/m] at points x, y (arrays or scalars).
+def kappa_field(x, y, zones, order=2):
+    """Vertical-acceleration coefficient kappa [1/m] at points x, y (arrays or scalars);
+    order=1: the steepest slope of the bumps there instead [m/m].
 
     Overlapping zones ADD UP, exactly like the BeamNG heightmap (roughness.terrain_height
     sums their ripples), so the MPPI cost and the ground the car drives on agree. The sum
@@ -321,7 +390,7 @@ def kappa_field(x, y, zones):
     for (cx, cy, R, A, wl) in zones:
         d = np.hypot(x - cx, y - cy)
         w = np.where(d < R, 0.5 * (1.0 + np.cos(np.pi * np.minimum(d, R) / R)), 0.0)
-        k = k + 0.5 * A * (2.0 * math.pi / wl) ** 2 * w
+        k = k + 0.5 * A * (2.0 * math.pi / wl) ** order * w
     return k
 
 

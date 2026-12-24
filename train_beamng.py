@@ -2,7 +2,7 @@
 train_beamng.py - PPO on the BeamNG weight task (beamng_rl_env.py), real time (Log/42).
 
 8 cars in one headless BeamNG are the 8 parallel environments. They drive the training
-tracks: by default the folder data/beamng_rl/tracks/train (100 tracks; every round each car
+tracks: by default the folder data/beamng_rl/tracks/train (200 tracks; every round each car
 gets a different one, drawn at random), or one given track file on all 8 ovals. The test
 tracks (tracks/test) are never used here (Log/57). BeamNG is paused only while PPO updates
 its network after each rollout (8 x 512 decisions = 256 s of driving).

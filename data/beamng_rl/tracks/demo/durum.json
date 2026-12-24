@@ -1,0 +1,18 @@
+{
+  "name": "durum",
+  "about": "Log/71 state-of-the-system demo, written by hand: every feature the controller handles, on one lap. Bottom straight: an 8 cm round block ON the path (drive over or around). Right bend: mild long-wave bumps (A 0.15 m, wavelength 10 m), as on the generated tracks. Top straight: very rough short waves (A 0.20 m, wavelength 3 m) with an 8 cm curb on the left, 1.5-3.7 m from the path, s 64-90 (the curb pays here, Log/66). Left bend: two impassable obstacles (from t2014, CBF). Return straight: a 7 cm speed bump across the whole road, s 146-147 (cannot be avoided).",
+  "mppi_seed": 71,
+  "obstacles": [
+    [-26.926, 20.299, 1.012],
+    [-18.27, 2.751, 0.958]
+  ],
+  "roughness": [
+    [30.0, 15.0, 10.0, 0.15, 10.0],
+    [0.0, 30.0, 9.0, 0.2, 3.0]
+  ],
+  "elevation": [
+    {"type": "block", "x": 10.0, "y": 0.0, "r": 0.7, "height": 0.08},
+    {"type": "curb", "s": [64.0, 90.0], "offset": 2.6, "width": 2.2, "height": 0.08},
+    {"type": "curb", "s": [146.0, 147.0], "offset": 0.0, "width": 6.0, "height": 0.07}
+  ]
+}

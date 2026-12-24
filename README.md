@@ -52,7 +52,7 @@ changes from run to run (a run's name, a track, a model).
 |------|------|
 | `rl_config.json`, `rl_settings.py` | every RL setting, each key explained in the file's `_comments` block; every training keeps a copy in its run folder |
 | `rl_task.py` | the task: decision period, reward, episode rules, collision check, observation grid, the MPPI's UDP protocol |
-| `rl_scenarios.py`, `data/beamng_rl/tracks/` | the obstacle and roughness layers and their reference values; track files and the generator that writes them: `train/` (100 training tracks, layout seeds 100–199), `test/` (20 test tracks the training never sees, seeds 2000–2019), `t2014.json` (Log/50) |
+| `rl_scenarios.py`, `data/beamng_rl/tracks/` | the obstacle and roughness layers and their reference values; track files and the generator that writes them: `train/` (200 training tracks: layout seeds 100–199 of profile `genis`, 300–399 of `yama`), `test/` (40 test tracks the training never sees: seeds 2000–2019 and 2100–2119); `yama` tracks have very rough patches on the road with smooth ground beside them, `t2014.json` (Log/50) |
 | `beamng_cars.py` | BeamNG with 8 cars, each driven by its own `MppiCpp.exe`: cars, obstacles, heightmap, real time |
 | `beamng_rl_env.py` | the environment: 8 cars = 8 parallel environments, reward and observation every 0.5 s |
 | `train_beamng.py` | PPO training |
@@ -85,12 +85,13 @@ The bridge always runs in real time (the paused step mode was removed). `MPPI_RO
 RL in BeamNG:
 
 ```sh
-python train_beamng.py --name beamng_ppo                      # PPO, 8 cars on the 100 training tracks (8 different per round), no window
+python train_beamng.py --name beamng_ppo                      # PPO, 8 cars on the 200 training tracks (8 different per round), no window
 python train_beamng.py --name beamng_ppo_t2003 --track t2003  # one track on all 8 ovals instead
 python plot_training.py rl_runs/beamng_ppo                    # -> rl_runs/beamng_ppo/training.png
-python eval_beamng.py --model rl_runs/beamng_ppo/final.zip    # test on the 20 unseen test tracks: one car, BeamNG window, path drawn, lap figures
+python eval_beamng.py --model rl_runs/beamng_ppo/final.zip    # test on the 40 unseen test tracks: one car, BeamNG window, path drawn, lap figures
 python rl_scenarios.py --seed 2003 --profile genis             # writes data/beamng_rl/tracks/t2003.json
 python rl_scenarios.py --seed 100:200 --out data/beamng_rl/tracks/train   # how the training set was written (test: 2000:2020, tracks/test)
+python rl_scenarios.py --seed 300:400 --profile yama --out data/beamng_rl/tracks/train   # its tracks with rough patches (test: 2100:2120)
 ```
 
 Everything else (training length, start weights, gSDE, the rate input, reward, PPO) is set

@@ -197,8 +197,7 @@ __global__ void mppi_rollout_kernel(
     float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
     const float* roughness, int rough_rows, int rough_cols,
     float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
-    int obs_speed_scaled,
-    float rough_min_speed, float rough_min_speed_weight
+    int obs_speed_scaled
 ) {
 
     int k = blockIdx.x * blockDim.x + threadIdx.x;
@@ -299,14 +298,6 @@ __global__ void mppi_rollout_kernel(
             float rough = sample_grid(x, y, roughness, rough_rows, rough_cols,
                                       rough_res, rough_x_min, rough_y_min);
             stage_cost += roughness_weight * rough * v * v;
-            // Minimum speed on rough ground (Log/64). With a high roughness weight or a low
-            // speed weight the v^2 cost above makes a crawl the cheapest plan, and the model
-            // has no slopes, so in BeamNG the car then stops on the first bump (Log/62). A
-            // fixed weight, not one PPO sets, keeps the plan above rough_min_speed.
-            if (rough_min_speed_weight > 0.0f && rough > 0.0f && v < rough_min_speed) {
-                float dv = rough_min_speed - v;
-                stage_cost += rough_min_speed_weight * dv * dv;
-            }
         }
 
 
@@ -365,8 +356,7 @@ extern "C" void launch_mppi_gpu(
     float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
     const float* h_roughness, int rough_rows, int rough_cols,
     float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
-    int obs_speed_scaled,
-    float rough_min_speed, float rough_min_speed_weight
+    int obs_speed_scaled
 ) {
     float *d_state, *d_u, *d_noise, *d_path, *d_costs;
     Obstacle *d_obs;
@@ -424,8 +414,7 @@ extern "C" void launch_mppi_gpu(
         d_rough, rough_rows, rough_cols,
         rough_res, rough_x_min, rough_y_min,
         use_roughness ? roughness_weight : 0.0f,
-        obs_speed_scaled,
-        rough_min_speed, rough_min_speed_weight
+        obs_speed_scaled
     );
 
 

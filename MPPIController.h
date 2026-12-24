@@ -44,8 +44,7 @@ extern "C" void launch_mppi_gpu(
     float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
     const float* h_roughness, int rough_rows, int rough_cols,
     float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
-    int obs_speed_scaled,
-    float rough_min_speed, float rough_min_speed_weight
+    int obs_speed_scaled
 );
 
 class MPPIController {
@@ -93,11 +92,6 @@ public:
     // grid is kept so a later set_layer_weights() can switch it on.
     void set_roughness_map(const std::vector<float>& data, int rows, int cols,
                            float resolution, float x_min, float y_min, float weight);
-
-    // Minimum speed on rough ground (Log/64): where the roughness layer is > 0, the stage cost
-    // adds weight * (speed - v)^2 for v below speed. A fixed weight from config.json
-    // ROUGH_MIN_SPEED, not one PPO sets; weight <= 0 = off.
-    void set_rough_min_speed(double speed, double weight);
 
     // Cost-layer weights chosen at run time (RL). Only the soft layers change; the hard
     // collision check stays on whatever the weights are.
@@ -169,7 +163,6 @@ private:
     int   rough_rows = 0, rough_cols = 0;
     float rough_res = 1.0f, rough_x_min = 0.0f, rough_y_min = 0.0f;
     float roughness_weight = 0.0f;
-    float rough_min_speed = 0.0f, rough_min_speed_weight = 0.0f;   // see set_rough_min_speed
 
     // Reference path
     MatrixXd ref_path; // N x 4 [x, y, yaw, v]

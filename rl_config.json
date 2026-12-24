@@ -28,7 +28,7 @@
         "near_margin_m": 0.25,
         "dev_free_m": 0.5,
         "r_finish": 20.0,
-        "r_fail": 100.0
+        "r_fail": 300.0
     },
     "observation": {
         "s_ahead_m": [0.0, 2.0, 4.0, 6.0, 8.0, 11.0, 14.0, 18.0],
@@ -56,15 +56,15 @@
         "device": "cpu"
     },
     "train": {
-        "steps": 20000,
+        "steps": 200000,
         "track": "data/beamng_rl/tracks/train",
         "round_s": 300.0,
         "seed": 7,
         "init_action": [0.0, 0.0, 0.0, 0.0, 0.0],
-        "sde": false,
+        "sde": true,
         "sde_freq": 16,
         "sde_log_std": -2.5,
-        "obs_hz": false
+        "obs_hz": true
     },
     "eval": {
         "track": "data/beamng_rl/tracks/test",
@@ -99,7 +99,7 @@
             "near_margin_m": "See c_near.",
             "dev_free_m": "See c_dev.",
             "r_finish": "Bonus for a finished lap.",
-            "r_fail": "Penalty for a collision, leaving the track or getting stuck."
+            "r_fail": "Penalty for a lap that is not finished: getting stuck, a collision or leaving the track. 300 since Log/77: with 100, getting stuck in front of a very rough patch scored better than driving past it and finishing."
         },
         "observation": {
             "s_ahead_m": "Layer samples along the path ahead of the car [m] ...",
@@ -113,7 +113,7 @@
             "slots": "Start spots [x0, y0] of the ovals on tech_ground; oval k covers x in [x0, x0+30], y in [y0-30, y0+30], >= 20 m from the next and clear of trees and rocks (Log/41)."
         },
         "ppo": "stable-baselines3 PPO (train_beamng.py). n_steps = decisions per environment and update (x 8 cars = 4096). gamma 0.99 and gae_lambda 0.95 look ~17 decisions (8 s) ahead. log_std_init -1 = exploration std 0.37 without gSDE (with gSDE: train.sde_log_std). normalize_reward: VecNormalize scales the reward only; observations stay raw. checkpoints: saved models per training (one every steps / checkpoints decisions).",
-        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = RL decisions of all cars together. track = the training tracks: a folder of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. Default data/beamng_rl/tracks/train: 100 tracks, layout seeds 100-199, profile genis (Log/57); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). seed = PPO's seed and the draw of the tracks per round. init_action = the policy's initial mean action and every episode's start weights, one number per weight (rl_task.W_NAMES: step, rough, position, yaw, speed): 0 = the centres, i.e. the layers at 1 / 1 and the tracking weights as in config.json (Log/60). Until Log/60 two numbers: [0, 0] = 100/1, [-0.8, -0.8] = 16/0.16 (the deliberately wrong start of Log/44-50). sde, sde_freq, sde_log_std: gSDE exploration (Log/45); obs_hz: the control-rate input (Log/45); Log/45 and Log/50 trained with both on and init_action [-0.8, -0.8]. In a run folder's copy this section holds the values the run used (eval_beamng.py reads the track, init_action and obs_hz from it). Until Log/56 these were command-line options.",
-        "eval": "eval_beamng.py's default. The test asks whether the policy drives the track properly: one car drives the test tracks with the policy (deterministic), BeamNG's window open, the reference path drawn in blue and the car's path in red, and after each lap a figure of the path driven with the speed, the weights, the vertical acceleration and the distance to obstacles (Log/56). track = the test tracks: default data/beamng_rl/tracks/test, 20 tracks (layout seeds 2000-2019, the old evaluation set of Log/42-45) that the training never sees (Log/57); runs whose copy has no eval.track (before Log/57) are tested on their training track. repeats = laps per track (one lap per round). For experiments --cars 8 drives the training's eight ovals at once (needed for --fixed constants); --headless turns the window off. In an evaluation folder's copy this section holds the values used."
+        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = RL decisions of all cars together. track = the training tracks: a folder of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. Default data/beamng_rl/tracks/train: 200 tracks, layout seeds 100-199 of profile genis (Log/57) and 300-399 of profile yama (very rough patches on the road with smooth ground beside them, Log/77); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). seed = PPO's seed and the draw of the tracks per round. init_action = the policy's initial mean action and every episode's start weights, one number per weight (rl_task.W_NAMES: step, rough, position, yaw, speed): 0 = the centres, i.e. the layers at 1 / 1 and the tracking weights as in config.json (Log/60). Until Log/60 two numbers: [0, 0] = 100/1, [-0.8, -0.8] = 16/0.16 (the deliberately wrong start of Log/44-50). sde, sde_freq, sde_log_std: gSDE exploration (Log/45); obs_hz: the control-rate input (Log/45); Log/45 and Log/50 trained with both on and init_action [-0.8, -0.8]. In a run folder's copy this section holds the values the run used (eval_beamng.py reads the track, init_action and obs_hz from it). Until Log/56 these were command-line options.",
+        "eval": "eval_beamng.py's default. The test asks whether the policy drives the track properly: one car drives the test tracks with the policy (deterministic), BeamNG's window open, the reference path drawn in blue and the car's path in red, and after each lap a figure of the path driven with the speed, the weights, the vertical acceleration and the distance to obstacles (Log/56). track = the test tracks: default data/beamng_rl/tracks/test, 40 tracks the training never sees: layout seeds 2000-2019 of profile genis, the old evaluation set of Log/42-45 (Log/57), and 2100-2119 of profile yama (Log/77); runs whose copy has no eval.track (before Log/57) are tested on their training track. repeats = laps per track (one lap per round). For experiments --cars 8 drives the training's eight ovals at once (needed for --fixed constants); --headless turns the window off. In an evaluation folder's copy this section holds the values used."
     }
 }

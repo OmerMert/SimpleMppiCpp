@@ -278,6 +278,9 @@ class BeamNGVecEnv(VecEnv):
         self.bng = BeamNGpy("localhost", 25252, home=BNG_HOME, user=BNG_USER,
                             headless=headless)
         self.bng.open()
+        if not headless:                               # the window's main menu pauses the sim when it
+            time.sleep(8)                              # appears; during a scenario start the car then
+                                                       # never moves (Log/77)
         WATCH.bng = self.bng
         self.bng.settings.set_particles_enabled(False)  # dust slowed every frame (Log/41)
         self.workers = [CarWorker(k, m, self.clock) for k, m in enumerate(self.mppis)]

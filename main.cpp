@@ -59,8 +59,6 @@ double      obstacle_costmap_weight;
 // Absent file or weight 0 disables it, which keeps the paper configuration unchanged.
 std::string roughness_filepath;
 double      roughness_cost_weight;
-// config ROUGH_MIN_SPEED: minimum speed where the roughness layer is > 0 (Log/64); weight 0 = off
-double      rough_min_speed = 0.0, rough_min_speed_weight = 0.0;
 
 
 // [x,y,r] circles or [x,y,w,h] rectangles (as their circumscribing circle).
@@ -128,11 +126,6 @@ void ReadConfig() {
 
     roughness_filepath    = cfg.value("ROUGHNESS_FILE", std::string(""));
     roughness_cost_weight = cfg.value("ROUGHNESS_COST_WEIGHT", 0.0);
-    {
-        const json ms = cfg.value("ROUGH_MIN_SPEED", json::object());
-        rough_min_speed        = ms.value("speed", 0.0);
-        rough_min_speed_weight = ms.value("weight", 0.0);
-    }
 
     // Obstacles for the CBF: exact circles from OBSTACLES_FILE. Either the scenario master
     // (data/beamng_rl/scenario.json, an object whose "obstacles" key holds [x,y,r] or
@@ -477,7 +470,6 @@ int main(int argc, char* argv[]) {
     );
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
     mppi.set_ref_point_lr(ref_point_lr);
-    mppi.set_rough_min_speed(rough_min_speed, rough_min_speed_weight);
 
     // Grid bounds convention must match rl_scenarios.py exactly.
     const float grid_x_min = (float)(ref_path.col(0).minCoeff() - grid_margin);
@@ -522,9 +514,6 @@ int main(int argc, char* argv[]) {
               << " lambda=" << param_lambda << std::endl;
     std::cout << "[CONFIG] footprint: " << vehicle_width << " x " << vehicle_length
               << " m, safety_margin " << vehicle_safety_margin << std::endl;
-    std::cout << "[CONFIG] rough min speed: " << rough_min_speed << " m/s, weight "
-              << rough_min_speed_weight
-              << (rough_min_speed > 0.0 && rough_min_speed_weight > 0.0 ? "" : " (off)") << std::endl;
 
     SimulateBeamNG(mppi, serverSocket, destAddr, server);
 

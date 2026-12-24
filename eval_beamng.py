@@ -5,14 +5,14 @@ One car drives the test tracks with the policy (deterministic, no exploration no
 the single-car bridge: BeamNG's window is open, the reference path is drawn in blue and the
 car's own path in red as it drives. One lap is one round; --repeats rounds per track. The
 test tracks are rl_config.json eval.track, by default the folder data/beamng_rl/tracks/test:
-20 tracks the training never sees (Log/57). Runs whose settings copy has no eval.track
+40 tracks the training never sees (Log/57, Log/77). Runs whose settings copy has no eval.track
 (before Log/57) default to their training track.
 After each lap a figure shows the path driven on the track (obstacles, bumps) and, along the
 lap, the speed, the two weights the policy picked, the measured vertical acceleration and
 the distance to the obstacles. Reward and observation are those of the training: the
 settings come from the rl_config.json copy in the model's run folder.
 
-Usage:   python eval_beamng.py --model rl_runs/beamng_ppo/final.zip     (the 20 test tracks)
+Usage:   python eval_beamng.py --model rl_runs/beamng_ppo/final.zip     (the 40 test tracks)
          python eval_beamng.py --model rl_runs/beamng_ppo/final.zip --track t2003 --repeats 3
 Options for experiments (Log/54):
          --cars 8                several cars at once on their own copies of the track, as in

@@ -131,8 +131,7 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
         obs_rows, obs_cols, obs_res, obs_x_min, obs_y_min, obstacle_costmap_weight,
         roughness_data.empty() ? nullptr : roughness_data.data(),
         rough_rows, rough_cols, rough_res, rough_x_min, rough_y_min, roughness_weight,
-        obstacle_costmap_speed_scaled ? 1 : 0,
-        rough_min_speed, rough_min_speed_weight
+        obstacle_costmap_speed_scaled ? 1 : 0
     );
 
     t_gpu += ms_since(t_phase); t_phase = Clock::now();
@@ -333,11 +332,6 @@ void MPPIController::set_roughness_map(const std::vector<float>& data, int rows,
     rough_x_min      = x_min;
     rough_y_min      = y_min;
     roughness_weight = weight > 0.0f ? weight : 0.0f;
-}
-
-void MPPIController::set_rough_min_speed(double speed, double weight) {
-    rough_min_speed        = speed > 0.0 ? (float)speed : 0.0f;
-    rough_min_speed_weight = (speed > 0.0 && weight > 0.0) ? (float)weight : 0.0f;
 }
 
 void MPPIController::set_layer_weights(float obstacle_weight, float rough_weight) {

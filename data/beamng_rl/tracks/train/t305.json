@@ -1,0 +1,15 @@
+{
+  "name": "t305",
+  "about": "Layout seed 305 of rl_scenarios.ScenarioGenerator, profile yama: 2 obstacles [x, y, r], 2 rough zones [x, y, R, A, wavelength] on the oval (data/ovalpath.csv); mppi_seed = the MPPI's sampling-noise seed. Written by: python rl_scenarios.py --seed 300:400 --profile yama --out data/beamng_rl/tracks/train",
+  "seed": 305,
+  "profile": "yama",
+  "mppi_seed": 553697070,
+  "obstacles": [
+    [-22.996, 25.753, 0.918],
+    [10.5, 27.927, 0.852]
+  ],
+  "roughness": [
+    [29.17, 7.775, 2.769, 0.69, 3.01],
+    [30.273, 10.558, 2.769, 0.69, 3.01]
+  ]
+}
