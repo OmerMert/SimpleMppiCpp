@@ -5,6 +5,7 @@ Answers: does it follow the path? where/how much does it deviate? why?
 (correlates cross-track error with path curvature, speed, steering command)
 """
 import glob
+import json
 import sys
 import os
 import numpy as np
@@ -23,6 +24,10 @@ else:
     LOG_FILE = max(_logs, key=os.path.getmtime)
     print(f"Analyzing the newest run: {LOG_FILE}")
 OUT_PNG = os.path.splitext(LOG_FILE)[0] + "_analysis.png"
+
+with open("config.json", encoding="utf-8") as f:
+    CFG = json.load(f)
+STEER_CAP = CFG["max_steer_abs"]      # [rad]
 
 # ---- load ----
 path = np.loadtxt("data/ovalpath.csv", delimiter=",", skiprows=1)  # x,y,yaw,ref_v
@@ -58,7 +63,7 @@ print(f"  final pos MPPI=({mx[-1]:.1f},{my[-1]:.1f})  nearest wp {near_idx[-1]}/
       f"(~{laps_done*100:.0f}% of path)")
 print(f"  speed: mean {v.mean():.2f} m/s (ref ~{loc_refv.mean():.2f}) | max {v.max():.2f}")
 print(f"  steer_rad: mean|.| {np.abs(steer).mean():.3f} | max|.| {np.abs(steer).max():.3f} "
-      f"(cap 0.30) | accel mean {accel.mean():.2f}")
+      f"(cap {STEER_CAP:.2f}) | accel mean {accel.mean():.2f}")
 
 # straight vs corner split
 straight = loc_R > 25      # gentle
@@ -68,8 +73,8 @@ if corner.any() and straight.any():
     print(f"  straight (R>25m): mean {dev[straight].mean():.2f} m  ({straight.sum()} steps)")
     print(f"  corner  (R<=25m): mean {dev[corner].mean():.2f} m  ({corner.sum()} steps)")
     # is steering saturating in corners?
-    sat = (np.abs(steer) > 0.28).mean() * 100
-    print(f"  steering near cap (>0.28) {sat:.0f}% of the time"
+    sat = (np.abs(steer) > 0.95 * STEER_CAP).mean() * 100
+    print(f"  steering near cap (>{0.95 * STEER_CAP:.2f}) {sat:.0f}% of the time"
           + ("  <- SATURATING" if sat > 5 else ""))
 
 # ---- obstacle clearance (min_dist above is path deviation, not this) ----
@@ -78,11 +83,9 @@ if corner.any() and straight.any():
 # (corners, side midpoints, nose/tail centres, centre), blind between points 2.25 m apart.
 scn_file = os.path.join(os.path.dirname(LOG_FILE), "scenario.json")
 if os.path.exists(scn_file):
-    import json
     with open(scn_file) as f:
         obstacles = np.array(json.load(f).get("obstacles", []), dtype=float).reshape(-1, 3)
-    with open("config.json") as f:
-        fp = json.load(f)["VEHICLE_FOOTPRINT"]
+    fp = CFG["VEHICLE_FOOTPRINT"]
     L, W = fp["length"], fp["width"]
     c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
     kx = 0.5 * L * np.array([-1, -1, -1, 0, 0, 0, 1, 1, 1])
@@ -130,7 +133,7 @@ a.set_title("Speed tracking"); a.legend(fontsize=8); a.grid(alpha=0.3)
 
 a = ax[1, 1]
 a.plot(t, steer, "b-", lw=1, label="steer_rad")
-a.axhline(0.30, color="r", ls=":"); a.axhline(-0.30, color="r", ls=":", label="cap")
+a.axhline(STEER_CAP, color="r", ls=":"); a.axhline(-STEER_CAP, color="r", ls=":", label="cap")
 a.plot(t, loc_curv * 5, "m-", lw=0.8, alpha=0.6, label="path curv x5")
 a.set_xlabel("t [s]"); a.set_ylabel("steer [rad]")
 a.set_title("Steering command vs path curvature"); a.legend(fontsize=8); a.grid(alpha=0.3)

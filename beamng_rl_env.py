@@ -182,7 +182,7 @@ class CarWorker(threading.Thread):
         gz2 = float(car.veh.sensors["gforces"]["gz2"])
         self.seq += 1
         wts = self.weights                            # the weights this solve uses
-        r = self.mppi.solve(float(self.seq), s, E.packet_weights(wts))
+        r = self.mppi.solve(float(self.seq), s, wts)
         car.veh.control(**car.command(r[1], r[2], s[3]))
         mx, my, myaw, v = s
         seg = PATH[self.idx:min(N_PATH, self.idx + E.SEARCH_FWD), :2]
@@ -369,20 +369,17 @@ class BeamNGVecEnv(VecEnv):
         for k, trk in enumerate(tracks or self._draw_tracks()):
             scn = {"obstacles": trk["obstacles"], "roughness": trk["roughness"],
                    "mppi_seed": int(trk["mppi_seed"])}
-            if trk.get("elevation"):                   # curbs and low blocks (Log/58)
-                scn["elevation"] = trk["elevation"]
             d = self.gen.write(scn, os.path.join(self.run_dir, "layouts",
-                                                 f"r{self.round:04d}_c{k}"), elevation_map=True)
+                                                 f"r{self.round:04d}_c{k}"))
             lay.append((trk["name"], scn, d))
         circles = [np.array(s["obstacles"], dtype=float).reshape(-1, 3) for _, s, _ in lay]
         zones = [[tuple(z) for z in s["roughness"]] for _, s, _ in lay]
-        feats = [s.get("elevation", []) for _, s, _ in lay]
         cars = [Car(k, *SLOTS[k]) for k in range(N_CARS)]
         for c in cars:
             c.veh.sensors.attach("gforces", GForces())
         load_layout_scenario(self.bng, f"rl_r{self.round}", cars, circles)
         cars[0].veh.sensors.attach("timer", Timer())
-        self.hmap = build_heightmap_slots(zones, feats)
+        self.hmap = build_heightmap_slots(zones)
         setup_ground(self.bng, cars, self.hmap)      # import, every car on its start
         for c in cars:
             set_nominal_frame(c)
@@ -393,7 +390,7 @@ class BeamNGVecEnv(VecEnv):
             g = float(c.veh.sensors["gforces"]["gz2"])
             w.car, w.track, w.lay_dir = c, lay[k][0], lay[k][2]
             w.circles, w.zones = circles[k], zones[k]
-            w.ground = self.gen.ground_map(zones[k], feats[k])
+            w.ground = self.gen.ground_map(zones[k])
             w.g_ref = g if abs(g + 9.805) < 0.3 else -9.805
             self._arm(k)
         set_realtime(self.bng, FPS)                # 50 fps, own clock, resumed

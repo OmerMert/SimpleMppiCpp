@@ -2,7 +2,7 @@
 
 No simulator and no RL: the C++ MPPI (server mode, rl_task.py's protocol) drives the
 kinematic bicycle it assumes itself, optionally with model mismatch drawn once per run
-(steering gain, steering delay, speed lag, yaw noise). The layer weights are fixed for the
+(steering gain, steering delay, speed lag, yaw noise). The five weights are fixed for the
 run. A run is repeatable: the layout, the mismatch and the MPPI's sampling noise all come
 from its seed. Reward and episode rules are the RL task's (rl_task.py), so a run's return
 means the same as in the RL evaluations.
@@ -22,7 +22,7 @@ from collections import deque
 import numpy as np
 
 import rl_task as E
-from rl_scenarios import ScenarioGenerator, kappa_at, path_arclength, path_normals
+from rl_scenarios import ScenarioGenerator, kappa_field, path_arclength, path_normals
 
 # Model mismatch per run, drawn uniformly from these ranges (Log/22): steering gain [-],
 # steering delay [control steps, both ends included], speed lag [s], yaw-rate noise [rad/s].
@@ -92,7 +92,7 @@ class KinematicSim:
     """
 
     def __init__(self, env_id=0, base_port=5100, randomize_plant=True, scenario_kwargs=None,
-                 weights=(100.0, 1.0), exe=None, seed=None):
+                 weights=E.W_CENTER, exe=None, seed=None):
         self.env_id = env_id
         self.cfg, self.path = E.load_cfg()
         self.s_path = path_arclength(self.path)
@@ -103,7 +103,7 @@ class KinematicSim:
         m = float(fp.get("safety_margin_rate", 1.0))
         self.vw, self.vl = float(fp.get("width", 1.9)) * m, float(fp.get("length", 4.5)) * m
         self.randomize_plant = randomize_plant
-        self.weights = tuple(weights)
+        self.weights = tuple(weights)             # in the order of rl_task.W_NAMES
         self.gen = ScenarioGenerator(self.path, **(scenario_kwargs or {}))
         self.scn_dir = os.path.join(E.WORK_DIR, "scenarios", f"env{env_id}")
 
@@ -120,7 +120,7 @@ class KinematicSim:
         self.addr = ("127.0.0.1", self.port_cpp)
         self.rng = np.random.default_rng(seed)
         self.scenario = None
-        self.record = False            # True: keep (x, y, v, w_obs, w_rough) per control step
+        self.record = False            # True: keep (x, y, v) per control step
         self.trace = []
 
     # --- UDP -----------------------------------------------------------------------------
@@ -156,10 +156,10 @@ class KinematicSim:
             raise RuntimeError(f"controller failed to load {scn_dir} (see rl_runs/logs)")
         raise RuntimeError("controller did not answer the ResetPacket")
 
-    def _solve(self, t, s, w_obs, w_rough):
+    def _solve(self, t, s):
         x, y, yaw, v = s
-        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, v, 1, 2, w_obs, w_rough,
-                                     *[0.0] * 6), self.addr)
+        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, v, 1, 0, *self.weights),
+                         self.addr)
         _, steer, accel, solve_ms, _ = self._recv_ctrl(
             10.0, lambda p: p[4] in (0, 1) and abs(p[0] - t) < 1e-9)
         return steer, accel, solve_ms
@@ -189,9 +189,7 @@ class KinematicSim:
         # The MPPI's sampling noise is part of the run too: drawn from the run's rng, it
         # makes a seeded run fully repeatable.
         self.scenario.setdefault("mppi_seed", int(self.rng.integers(0, 2**31 - 1)))
-        # the obstacle layer and its weight 100 of the stall tests (Log/30-35), not the step
-        # layer of Log/60
-        self.gen.write(self.scenario, self.scn_dir, first_layer="obstacle")
+        self.gen.write(self.scenario, self.scn_dir)
         self.circles = np.array(self.scenario["obstacles"], dtype=float).reshape(-1, 3)
         self._load_scenario(self.scn_dir)
 
@@ -208,9 +206,8 @@ class KinematicSim:
 
     def step(self):
         reward, terminated, truncated = 0.0, False, False
-        w_obs, w_rough = self.weights
         for _ in range(E.DECISION_STEPS):
-            steer, accel, solve_ms = self._solve(self.t, self.state, w_obs, w_rough)
+            steer, accel, solve_ms = self._solve(self.t, self.state)
             self.ep["solve_ms"].append(solve_ms)
             s_before = self.s_path[self.idx]
             self.state = self.plant.step(self.state, steer, accel)
@@ -218,12 +215,12 @@ class KinematicSim:
             self.steps += 1
             x, y, yaw, v = self.state
             if self.record:
-                self.trace.append((x, y, v, w_obs, w_rough))
+                self.trace.append((x, y, v))
             self._nearest(x, y)
             progress = self.s_path[self.idx] - s_before
             self.progress_hist.append(self.progress_hist[-1] + progress)
 
-            a_z = kappa_at(x, y, self.scenario["roughness"]) * v * v
+            a_z = float(kappa_field(x, y, self.scenario["roughness"])) * v * v
             clear = self._clearance(x, y, yaw)
             p = self.path[self.idx]
             e_lat = abs((x - p[0]) * self.normals[self.idx, 0] + (y - p[1]) * self.normals[self.idx, 1])

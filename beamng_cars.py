@@ -9,12 +9,12 @@ The BeamNG side of the RL environment (beamng_rl_env.py):
     loads a layout (scenario.json + its elevation map); every control step sends the state and
     the cost weights and gets steering and acceleration back (protocol: rl_task.py).
   * The scene: every car on its own copy of the oval on the tech_ground level (SLOTS,
-    rl_config.json beamng section), the obstacles as cylinders, the roughness zones and the
-    elevation features (curbs, low blocks; Log/58) as one heightmap under all ovals.
+    rl_config.json beamng section), the obstacles as cylinders, the roughness zones as one
+    heightmap under all ovals.
   * Realtime: a 50 fps limit like the bridge and the simulation on its own clock.
 
-Until Log/56 these parts lived in two measurement scripts, beamng_speed_test.py (Log/38) and
-beamng_headroom.py (Log/41); both are in experiments/ now and use this module.
+Until Log/56 these parts lived in the measurement scripts of Log/38 and Log/41;
+experiments/beamng_speed_test.py uses them from here.
 """
 import csv
 import glob
@@ -33,7 +33,7 @@ from beamngpy import Scenario, Vehicle
 
 import rl_task as E
 from beamng_frame import cylinder, middle_state, reported_node
-from rl_scenarios import TER_RES, TER_ZCLAMP, ScenarioGenerator
+from rl_scenarios import TER_RES, TER_ZCLAMP, ground_height
 from rl_settings import RL
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
@@ -274,7 +274,7 @@ class Mppi:
                     return pkt
 
     def load(self, scn_dir, deadline_s=60.0):
-        """Load a layout (scenario.json + its maps); also waits out the CUDA start-up."""
+        """Load a layout (scenario.json + its elevation map); also waits out the CUDA start-up."""
         pkt = struct.pack(E.RESET_FMT, E.RESET_MAGIC, 0,
                           scn_dir.replace("\\", "/").encode()[:255])
         end = time.monotonic() + deadline_s
@@ -292,13 +292,11 @@ class Mppi:
         raise RuntimeError(f"MppiCpp on port {self.port_cpp} did not answer the ResetPacket")
 
     def solve(self, t, s, w):
-        """State s = (x, y, yaw, v) and the weights w in the packet's order
-        (rl_task.packet_weights, or only its first few) -> ControlPacket (t, steer, accel,
-        solve_ms, flag)."""
+        """State s = (x, y, yaw, v) and the five weights w (rl_task.W_NAMES) -> ControlPacket
+        (t, steer, accel, solve_ms, flag)."""
         x, y, yaw, v = s
-        w = [float(c) for c in w]
-        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, len(w),
-                                     *w, *[0.0] * (8 - len(w))), self.addr)
+        self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, 0, *w),
+                         self.addr)
         return self._recv(10.0, lambda p: p[4] in (0, 1) and abs(p[0] - t) < 1e-9)
 
     def close(self):
@@ -333,35 +331,26 @@ def load_layout_scenario(bng, name, cars, circles):
     bng.control.step(10, wait=True)
 
 
-_GEN = ScenarioGenerator(E.PATH)
-
-
-def ground_height_np(mx, my, zones, features=()):
-    """The ground of one oval in its MPPI frame. The same function makes the MPPI's elevation
-    map (rl_scenarios.ScenarioGenerator.ground_height, Log/78)."""
-    return _GEN.ground_height(mx, my, zones, features)
-
-
-def build_heightmap_slots(zone_lists, feature_lists=None):
-    """One heightmap for all ovals: under oval k the ground of zone_lists[k] and
-    feature_lists[k] (ground_height_np). Every cell takes its nearest oval, in that car's
-    MPPI frame. None if no oval has a rough zone or a feature (flat ground)."""
-    feature_lists = feature_lists or [[] for _ in zone_lists]
-    if not any(zone_lists) and not any(feature_lists):
+def build_heightmap_slots(zone_lists):
+    """One heightmap for all ovals: under oval k the ground of zone_lists[k], from the function
+    that also makes the MPPI's elevation map (rl_scenarios.ground_height, Log/78). Every cell
+    takes its nearest oval, in that car's MPPI frame. None if no oval has a rough zone (flat
+    ground)."""
+    if not any(zone_lists):
         return None
     w = -TER_HALF + np.arange(TER_N) * TER_RES
     H = np.zeros((TER_N, TER_N))
     slots = SLOTS[:N_CARS]
     centres = np.array([(x0 + 15.0, y0) for x0, y0 in slots])      # oval centres, world
     for k, (x0, y0) in enumerate(slots):
-        if not zone_lists[k] and not feature_lists[k]:
+        if not zone_lists[k]:
             continue
         i0, i1 = [int(np.clip((v + TER_HALF) / TER_RES, 0, TER_N)) for v in (x0 - 25, x0 + 55)]
         j0, j1 = [int(np.clip((v + TER_HALF) / TER_RES, 0, TER_N)) for v in (y0 - 55, y0 + 55)]
         WX, WY = np.meshgrid(w[i0:i1], w[j0:j1], indexing="ij")
         dk = (WX - centres[k, 0]) ** 2 + (WY - centres[k, 1]) ** 2
         dmin = np.min([(WX - cx) ** 2 + (WY - cy) ** 2 for cx, cy in centres], axis=0)
-        h = ground_height_np(-(WY - y0), WX - x0, zone_lists[k], feature_lists[k])  # MPPI frame
+        h = ground_height(-(WY - y0), WX - x0, zone_lists[k])       # in its MPPI frame
         H[i0:i1, j0:j1] = np.where(dk <= dmin, h, H[i0:i1, j0:j1])
     H = np.clip(H, -TER_ZCLAMP, TER_ZCLAMP)
     zmin, zmax = float(H.min()), float(H.max())

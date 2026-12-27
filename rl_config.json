@@ -101,7 +101,7 @@
             "c_time": "Per second of driving.",
             "c_rough": "Roughness penalty c_rough x a_z^2 x dt, a_z = the vertical acceleration BeamNG measures. 100 = what every training since Log/42 used (until Log/52 written as 10 x train.comfort 10: 10 had been set for the kinematic model a_z = kappa v^2, ~3x the measured one, Log/41). It sets the trade-off between lap time and shaking, i.e. the goal PPO optimises; PPO does not choose it.",
             "c_near": "Near-miss penalty per control step: c_near x max(0, near_margin_m - clearance).",
-            "c_dev": "Deviation penalty: c_dev x max(0, |lateral error| - dev_free_m)^2 x dt. 0 since Log/61 (user's choice): the reward judges the outcome (progress, time, vibration, near misses, failures), not how close the car stays to the reference path, so leaving it for a smoother surface (a curb, Log/60) is not punished; the MPPI's own tracking cost (the position weight PPO sets) still pulls the car to the path, and episode.off_track_m ends a lap that strays too far. It was 2 in Log/22-60.",
+            "c_dev": "Deviation penalty: c_dev x max(0, |lateral error| - dev_free_m)^2 x dt. 0 since Log/61 (user's choice): the reward judges the outcome (progress, time, vibration, near misses, failures), not how close the car stays to the reference path, so going around rough ground is not punished; the MPPI's own tracking cost (the position weight PPO sets) still pulls the car to the path, and episode.off_track_m ends a lap that strays too far. It was 2 in Log/22-60.",
             "c_smooth": "Per decision: c_smooth x |a - a_prev|^2. The evaluations leave it out of the task return.",
             "near_margin_m": "See c_near.",
             "dev_free_m": "See c_dev.",

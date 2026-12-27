@@ -1,17 +1,13 @@
-"""Builds the MPPI layers of the BeamNG RL scenario from its master file (beamng-rl, Log/26).
+"""The bridge's scenario from its master file (beamng-rl, Log/26).
 
-    python beamng_bridge.py          # runs this first, then drives: realtime, rough ground
+    python beamng_bridge.py          # builds it into the run's folder, then drives
     python make_beamng_scenario.py   # only to look at preview.png without starting BeamNG
 
-Everything is set in the project config.json. Its OBSTACLES_FILE (data/beamng_rl/scenario.json)
-is the master: obstacle circles [x, y, r] and roughness zones [x, y, R, A, wavelength],
-metres, MPPI frame, edited by hand. Built from it here:
-  OBSTACLE_COSTMAP_FILE  RL obstacle layer: 1 inside, exp(-2 h) out to 2.5 m
-  ROUGHNESS_FILE         RL roughness layer: kappa / kappa_ref (rl_scenarios.py)
-  preview.png            layout picture, next to the master
-The MPPI weighs the two layers with OBSTACLE_COSTMAP_WEIGHT and ROUGHNESS_COST_WEIGHT and
-reads the obstacles straight from the master (CBF + hard collision check); the bridge
-builds the BeamNG obstacles and heightmap from the master. Only the MPPI reads the CSVs.
+config.json's OBSTACLES_FILE (data/beamng_rl/scenario.json) is the master: obstacle circles
+[x, y, r] and roughness zones [x, y, R, A, wavelength], metres, MPPI frame, edited by hand.
+build() writes from it the folder MppiCpp.exe loads: the obstacles and the elevation map
+(rl_scenarios.ScenarioGenerator.write, as for the RL tracks). preview.png, next to the master,
+shows both. The bridge puts the same obstacles and the same ground into BeamNG.
 """
 import json
 import math
@@ -19,7 +15,7 @@ import os
 
 import numpy as np
 
-from rl_scenarios import GRID_MARGIN, GRID_RES, KAPPA_REF, ScenarioGenerator
+from rl_scenarios import KAPPA_REF, TER_RES, ScenarioGenerator
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
 
@@ -53,21 +49,26 @@ def read_master(path=None):
     return obstacles, zones
 
 
-def save_preview(path, obstacles, rough, gen, title, filepath):
+def save_preview(path, obstacles, ground, title, filepath):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.patches import Circle
 
-    ext = [gen.x_min, gen.x_min + gen.cols * GRID_RES, gen.y_min, gen.y_min + gen.rows * GRID_RES]
+    h, x_min, y_min = ground                       # heights at the grid's corners
+    ext = [x_min - TER_RES / 2, x_min + (h.shape[1] - 0.5) * TER_RES,
+           y_min - TER_RES / 2, y_min + (h.shape[0] - 0.5) * TER_RES]
+    top = max(0.05, float(np.abs(h).max()))
+    low_high = LinearSegmentedColormap.from_list("h", ["#2a78d6", "#f7f6f3", "#c98500"])
     fig, ax = plt.subplots(figsize=(9, 5.5))
-    im = ax.imshow(rough, origin="lower", extent=ext, cmap="Oranges", vmin=0.0)
+    im = ax.imshow(h, origin="lower", extent=ext, cmap=low_high, vmin=-top, vmax=top)
     ax.plot(path[:, 0], path[:, 1], "k--", lw=1, label="referans yol")
     ax.annotate("", xy=(path[8, 0], path[8, 1]), xytext=(path[0, 0], path[0, 1]),
                 arrowprops=dict(arrowstyle="->", color="tab:green", lw=2))
     for (x, y, r) in obstacles:
         ax.add_patch(Circle((x, y), r, color="0.25"))
-    fig.colorbar(im, ax=ax, label="engebe katmanı  ρ = κ / κ_ref")
+    fig.colorbar(im, ax=ax, label="zemin yüksekliği [m]")
     ax.set_aspect("equal")
     ax.set_xlabel("x [m]")
     ax.set_ylabel("y [m]")
@@ -77,41 +78,34 @@ def save_preview(path, obstacles, rough, gen, title, filepath):
     plt.close(fig)
 
 
-def build():
-    """Master -> the two CSV layers and preview.png, at the places config.json names."""
+def build(out_dir=None, flat=False):
+    """Master -> preview.png and, with out_dir, the folder for MppiCpp.exe: scenario.json and the
+    elevation map. flat: without the roughness zones (the bridge's MPPI_ROUGH=0). Returns the
+    obstacles and the zones it used."""
     cfg = load_config()
-    # The C++ samples the layers with config's grid; they are rasterized on the RL grid.
-    if cfg.get("GRID_RESOLUTION") != GRID_RES or cfg.get("GRID_MARGIN") != GRID_MARGIN:
-        raise SystemExit(f"config.json GRID_RESOLUTION / GRID_MARGIN must be {GRID_RES} / "
-                         f"{GRID_MARGIN} (rl_scenarios.py), got {cfg.get('GRID_RESOLUTION')} / "
-                         f"{cfg.get('GRID_MARGIN')}: the layers would be misaligned.")
     master = master_path(cfg)
     obstacles, zones = read_master(master)
+    if flat:
+        zones = []
     path = np.genfromtxt(os.path.join(PROJ, cfg["REF_PATH_FILE"]), delimiter=",", skip_header=1)
     gen = ScenarioGenerator(path)
-
-    rough = gen.roughness_layer(zones)
-    for key, layer in (("OBSTACLE_COSTMAP_FILE", gen.obstacle_layer(obstacles)),
-                       ("ROUGHNESS_FILE", rough)):
-        out = os.path.join(PROJ, cfg[key])
-        os.makedirs(os.path.dirname(out), exist_ok=True)
-        np.savetxt(out, layer, fmt="%.4f", delimiter=",")
+    if out_dir:
+        gen.write({"obstacles": obstacles, "roughness": zones}, out_dir)
 
     rel = os.path.relpath(master, PROJ).replace("\\", "/")
-    save_preview(path, obstacles, rough, gen,
+    save_preview(path, obstacles, gen.ground_map(zones),
                  f"{rel}: {len(obstacles)} engel, {len(zones)} engebe bölgesi",
                  os.path.join(os.path.dirname(master), "preview.png"))
 
     print(f"[Scenario] {rel}: {len(obstacles)} obstacles, {len(zones)} roughness zones "
-          f"(layers and preview.png rebuilt)")
+          "(preview.png redrawn)")
     for (x, y, r) in obstacles:
         print(f"    obstacle ({x:7.2f}, {y:6.2f})  r = {r:.2f} m")
     for (x, y, R, A, wl) in zones:
         rho = 0.5 * A * (2.0 * math.pi / wl) ** 2 / KAPPA_REF
         print(f"    rough    ({x:7.2f}, {y:6.2f})  R = {R:5.2f} m  A = {A:.2f} m  "
               f"lambda = {wl:5.2f} m  peak rho = {rho:.2f}")
-    print(f"    MPPI: CBF on, w_obs = {cfg.get('OBSTACLE_COSTMAP_WEIGHT', 0):g}, "
-          f"w_rough = {cfg.get('ROUGHNESS_COST_WEIGHT', 0):g} (config.json)")
+    return obstacles, zones
 
 
 if __name__ == "__main__":

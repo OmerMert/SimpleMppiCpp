@@ -4,7 +4,8 @@ beamng_speed_test.py - how fast can BeamNG run the RL training loop?  (Log/38)
 Each of N etk800s drives the oval under its own MppiCpp (server mode, config.json as is).
 Car 0 starts at the bridge's spawn among the master's obstacles; the others start on clear
 spots of the tech_ground level, far apart (their MPPI still avoids the master's obstacles
-in its own frame, which costs the same). Every control step does exactly the BeamNG
+in its own frame, which costs the same). The ground is flat, in BeamNG and in the MPPIs'
+elevation map. Every control step does exactly the BeamNG
 traffic a training env needs - read every car's state, solve every car's MPPI, send every
 car's control, advance one 0.05 s tick - and the script times each part.
 
@@ -48,7 +49,6 @@ import importlib.util
 import json
 import math
 import os
-import socket
 import struct
 import subprocess
 import sys
@@ -63,10 +63,12 @@ from beamngpy import BeamNGpy, ProceduralCylinder, Scenario
 from beamngpy.sensors import Timer
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # the project
-from beamng_cars import (BNG_HOME, BNG_USER, CFG, EXE, PROJ, WATCH, Car,  # noqa: E402
-                         append_row, read_fps_settings, restore_fps_settings, set_realtime)
+import beamng_cars  # noqa: E402
+import rl_task as E  # noqa: E402
+from beamng_cars import (BNG_HOME, BNG_USER, CFG, PROJ, WATCH, Car, append_row,  # noqa: E402
+                         read_fps_settings, restore_fps_settings, set_realtime)
 from make_beamng_scenario import master_path, read_master  # noqa: E402
-from roughness import load_roughness_zones, terrain_height  # noqa: E402
+from rl_scenarios import ScenarioGenerator, ground_height  # noqa: E402
 
 OUT = os.path.join(PROJ, "runs", "speed_test")
 DT = CFG["delta_t"]
@@ -88,8 +90,6 @@ RT_CLOCKS = {"rt": 50, "rt_nolimit": None}      # realtime clock -> fps limit
 RT_WARMUP_S = 8.0     # realtime: driving before the measured window (start, acceleration)
 RT_WINDOW_S = 40.0    # measured window, well inside one lap (~65 s of sim time)
 
-STATE_FMT, CTRL_FMT = "dddddi", "ddddi"   # bridge <-> MppiCpp packets (main.cpp)
-CTRL_SIZE = struct.calcsize(CTRL_FMT)
 
 
 def pct(xs, p):
@@ -102,63 +102,35 @@ def mean(xs):
 
 
 # ---------------------------------------------------------------- the MPPI
-class Mppi:
-    """MppiCpp.exe in server mode on its own UDP port pair."""
+class Mppi(beamng_cars.Mppi):
+    """The RL environment's MPPI link with sending and receiving apart, so that all cars' MPPIs
+    solve at the same time. It sends the bridge's packet (no weights: config.json's)."""
 
     def __init__(self, k):
-        self.port_cpp, self.port_py = 5300 + 2 * k, 5301 + 2 * k
-        self.log = open(os.path.join(OUT, f"mppi_car{k}.log"), "w")
-        self.proc = subprocess.Popen([EXE, str(self.port_cpp), str(self.port_py), "server"],
-                                     cwd=PROJ, stdout=self.log, stderr=subprocess.STDOUT)
-        WATCH.procs.append(self.proc)
-        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self.sock.bind(("127.0.0.1", self.port_py))
-        self.addr = ("127.0.0.1", self.port_cpp)
-
-    def handshake(self, deadline_s=60.0):
-        """Resend a dummy state until the exe (CUDA start-up) answers it."""
-        pkt = struct.pack(STATE_FMT, -1.0, 0.0, 0.0, 0.0, 0.0, 1)
-        end = time.time() + deadline_s
-        self.sock.settimeout(0.5)
-        while time.time() < end:
-            if self.proc.poll() is not None:
-                return False
-            self.sock.sendto(pkt, self.addr)
-            try:
-                data, _ = self.sock.recvfrom(1024)
-                if len(data) == CTRL_SIZE:
-                    return True
-            except (socket.timeout, ConnectionResetError):
-                pass
-        return False
+        super().__init__(k, OUT)
 
     def send(self, t, x, y, yaw, v):
-        self.sock.sendto(struct.pack(STATE_FMT, float(t), x, y, yaw, max(0.0, v), 1),
+        self.sock.sendto(struct.pack(E.STATE_FMT, float(t), x, y, yaw, max(0.0, v), 1),
                          self.addr)
 
-    def recv(self, t, timeout=10.0):
-        """The reply to state t (stale handshake replies are skipped)."""
-        self.sock.settimeout(timeout)
-        while True:
-            try:
-                data, _ = self.sock.recvfrom(1024)
-            except ConnectionResetError:
-                continue
-            except socket.timeout:
-                raise RuntimeError(f"MPPI on port {self.port_cpp} did not answer")
-            if len(data) == CTRL_SIZE:
-                pkt = struct.unpack(CTRL_FMT, data)
-                if abs(pkt[0] - t) < 1e-9:
-                    return pkt                # (t, steer, accel, solve_ms, reset)
+    def recv(self, t):
+        """The reply to state t: (t, steer, accel, solve_ms, reset)."""
+        return self._recv(10.0, lambda p: abs(p[0] - t) < 1e-9)
 
-    def close(self):
-        try:
-            self.sock.sendto(struct.pack(STATE_FMT, 0.0, 0.0, 0.0, 0.0, 0.0, 0), self.addr)
-            self.proc.wait(5)
-        except Exception:
-            self.proc.kill()
-        self.sock.close()
-        self.log.close()
+
+def start_mppis(n):
+    """n MPPIs with the master's obstacles on flat ground, loaded and ready."""
+    mppis = [Mppi(k) for k in range(n)]
+    scn_dir = ScenarioGenerator(E.PATH).write({"obstacles": OBSTACLES, "roughness": []},
+                                              os.path.join(OUT, "scenario"))
+    try:
+        for m in mppis:
+            m.load(scn_dir)
+    except Exception:                        # GPU memory?
+        for m in mppis:
+            m.close()
+        raise
+    return mppis
 
 
 # ---------------------------------------------------------------- BeamNG helpers
@@ -278,9 +250,7 @@ def run_loop(bng, launch, clock, n, stamp, raw, pool):
         row["load_s"] = round(time.perf_counter() - t0, 1)
         WATCH.beat()
         t1 = time.perf_counter()
-        mppis = [Mppi(k) for k in range(n)]
-        if not all(m.handshake() for m in mppis):
-            raise RuntimeError("an MPPI process did not start (GPU memory?)")
+        mppis = start_mppis(n)
         row["mppi_start_s"] = round(time.perf_counter() - t1, 1)
         WATCH.beat()
         set_clock(bng, clock)
@@ -464,9 +434,7 @@ def run_realtime(bng, launch, clock, n, stamp, raw):
             c.calibrate()
         row["load_s"] = round(time.perf_counter() - t0, 1)
         WATCH.beat()
-        mppis = [Mppi(k) for k in range(n)]
-        if not all(m.handshake() for m in mppis):
-            raise RuntimeError("an MPPI process did not start (GPU memory?)")
+        mppis = start_mppis(n)
         WATCH.beat()
         set_realtime(bng, RT_CLOCKS[clock])
         outs, samples = drive_realtime(bng, cars, mppis)
@@ -497,17 +465,11 @@ def height_grid(n_px, scale):
     while bmp <= n_px:
         bmp *= 2
     half = 0.5 * bmp * scale
-    zones = load_roughness_zones(ROUGHNESS)
-    grid, zmin, zmax = {}, 1e9, -1e9
-    for i in range(n_px):
-        wx = -half + i * scale
-        row = {}
-        for j in range(n_px):
-            wy = -half + j * scale
-            h = max(-zclamp, min(zclamp, terrain_height(-wy, wx, zones)))
-            row[j] = h
-            zmin, zmax = min(zmin, h), max(zmax, h)
-        grid[i] = row
+    w = -half + np.arange(n_px) * scale
+    WX, WY = np.meshgrid(w, w, indexing="ij")
+    H = np.clip(ground_height(-WY, WX, ROUGHNESS), -zclamp, zclamp)
+    grid = {i: dict(enumerate(row)) for i, row in enumerate(H.tolist())}
+    zmin, zmax = float(H.min()), float(H.max())
     return grid, zmin, zmax, half
 
 

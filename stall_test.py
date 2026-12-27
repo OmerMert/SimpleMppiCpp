@@ -5,7 +5,7 @@
     python stall_test.py seed2089 --mismatch   # any layout seed, as the kinematic RL drew it
 
 No simulator and no RL: the C++ MPPI (server mode) drives the kinematic plant of
-kinematic_sim.py with the fixed best-constant layer weights (100 / 1), on a hand-made
+kinematic_sim.py with the weights of PPO's action 0 (config.json's own), on a hand-made
 scenario. Runs are repeatable (seeded MPPI noise), so a fix to the MPPI can be judged on
 exactly the same situation. A run ends finished / stuck (< 0.5 m progress in 3 s) /
 collision / off-track, as in the RL task. One figure per case goes to Log/.
@@ -38,7 +38,7 @@ CASES = {
 
 
 def run_case(name, mismatch=False, seed=0):
-    env = KinematicSim(env_id=80, randomize_plant=mismatch, weights=(100.0, 1.0))
+    env = KinematicSim(env_id=80, randomize_plant=mismatch)
     try:
         env.record = True
         case = CASES[name] if name in CASES else {"seed": int(name.removeprefix("seed"))}

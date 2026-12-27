@@ -29,13 +29,13 @@ __device__ float normalize_angle_diff(float diff) {
     return diff;
 }
 
-// Kinematic bicycle whose state point sits ref_point_lr metres AHEAD of the no-slip point
-// (rear axle). That point is not carried along its heading: in a bend it also moves
-// sideways at lr * yaw_rate (rigid body), which is the CG-referenced kinematic bicycle
-// (Kong et al. 2015) written with the longitudinal speed v. lr = 0 is the plain rear-axle
-// model, term for term. BeamNG's reported position is 1.58 m ahead of the etk800's no-slip
-// point (Log/33); without this term the model put the car ~0.35 m (1 s) outside of where it
-// really goes in bends.
+// Kinematic bicycle whose state point, the middle of the car's body, sits ref_point_lr metres
+// AHEAD of the no-slip point (rear axle). That point is not carried along its heading: in a
+// bend it also moves sideways at lr * yaw_rate (rigid body), which is the CG-referenced
+// kinematic bicycle (Kong et al. 2015) written with the longitudinal speed v. lr = 0 is the
+// plain rear-axle model, term for term. For the etk800 it is 1.30 m (measured in BeamNG,
+// Log/33 and Log/78); without this term the model put the car ~0.35 m (1 s) outside of where
+// it really goes in bends.
 __device__ void update_state_gpu(
     float* x, float* y, float* yaw, float* v,
     float steer, float accel, float dt,
@@ -52,20 +52,6 @@ __device__ void update_state_gpu(
     *yaw = current_yaw + yaw_rate * dt;
     *v = current_v + accel * dt;
 
-}
-
-// Costmap grid lookup: samples a grid at a world point (nearest cell).
-// Used by the obstacle and roughness layers. Outside the map -> 0.
-__device__ float sample_grid(
-    float x, float y,
-    const float* grid, int rows, int cols,
-    float res, float x_min, float y_min)
-{
-    if (grid == nullptr || rows <= 0 || cols <= 0) return 0.0f;
-    int c = (int)floorf((x - x_min) / res);
-    int r = (int)floorf((y - y_min) / res);
-    if (c < 0 || c >= cols || r < 0 || r >= rows) return 0.0f;
-    return grid[r * cols + c];
 }
 
 // Ground height at a world point, between the four corners of the elevation map around it
@@ -252,11 +238,6 @@ __global__ void mppi_rollout_kernel(
     float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w, float vehicle_l,
     float influence_radius, float cbf_weight, float decay_rate,
-    const float* obstacle_costmap, int obs_rows, int obs_cols,
-    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
-    const float* roughness, int rough_rows, int rough_cols,
-    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
-    int obs_speed_scaled,
     const GroundModel ground
 ) {
 
@@ -349,28 +330,6 @@ __global__ void mppi_rollout_kernel(
         stage_cost += compute_cbf_cost(x, y, yaw, obstacles, num_obs, vehicle_w, vehicle_l,
                                        influence_radius, cbf_weight, decay_rate);
 
-        // Obstacle costmap: an additional soft cost on top of compute_cbf_cost above,
-        // not a replacement for it. This grid is coarse and (x,y)-only, while the CBF
-        // stays the exact footprint- and yaw-aware check. Disabled by default; see
-        // config.json OBSTACLE_COSTMAP_WEIGHT.
-        if (obstacle_costmap_weight > 0.0f) {
-            float obs_cost = sample_grid(x, y, obstacle_costmap, obs_rows, obs_cols,
-                                         obs_res, obs_x_min, obs_y_min);
-            // x v^2 for the elevation map's step layer (Log/60): like the roughness layer,
-            // a prediction of the vertical acceleration a_z = kappa v^2 of crossing a step.
-            stage_cost += obstacle_costmap_weight * obs_cost * (obs_speed_scaled ? v * v : 1.0f);
-        }
-
-        // Terrain roughness layer, a soft cost scaled by v^2 (ported from the offroad
-        // branch, Log/12). A static w*roughness term cannot compete with the x/y tracking
-        // weight, so the car would barely move sideways; with v^2 it slows down instead:
-        //     v_rough ~= v_ref * w_v / (w_v + roughness_weight * roughness)
-        if (roughness_weight > 0.0f) {
-            float rough = sample_grid(x, y, roughness, rough_rows, rough_cols,
-                                      rough_res, rough_x_min, rough_y_min);
-            stage_cost += roughness_weight * rough * v * v;
-        }
-
         // The ground from the elevation map (Log/78): the car's four wheels stand on it.
         if (on_map) {
             float c = cosf(yaw), s = sinf(yaw);
@@ -441,17 +400,10 @@ extern "C" void launch_mppi_gpu(
     float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
-    const float* h_obstacle_costmap, int obs_rows, int obs_cols,
-    float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
-    const float* h_roughness, int rough_rows, int rough_cols,
-    float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
-    int obs_speed_scaled,
     const GroundModel* h_ground
 ) {
     float *d_state, *d_u, *d_noise, *d_path, *d_costs;
     Obstacle *d_obs;
-    float *d_obs_costmap = nullptr;
-    float *d_rough = nullptr;
 
     cudaMalloc(&d_state, 4 * sizeof(float));
     cudaMalloc(&d_u, T * 2 * sizeof(float));
@@ -465,22 +417,6 @@ extern "C" void launch_mppi_gpu(
     cudaMemcpy(d_noise, h_noise, K * T * 2 * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_path, h_ref_path, path_size * 4 * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_obs, h_obstacles, num_obs * sizeof(Obstacle), cudaMemcpyHostToDevice);
-
-    // Obstacle costmap grid: optional, additive on top of the analytic CBF.
-    const int obs_cells = obs_rows * obs_cols;
-    const bool use_obstacle_costmap = (h_obstacle_costmap != nullptr && obs_cells > 0 && obstacle_costmap_weight > 0.0f);
-    if (use_obstacle_costmap) {
-        cudaMalloc(&d_obs_costmap, obs_cells * sizeof(float));
-        cudaMemcpy(d_obs_costmap, h_obstacle_costmap, obs_cells * sizeof(float), cudaMemcpyHostToDevice);
-    }
-
-    // Roughness grid: optional soft layer.
-    const int rough_cells = rough_rows * rough_cols;
-    const bool use_roughness = (h_roughness != nullptr && rough_cells > 0 && roughness_weight > 0.0f);
-    if (use_roughness) {
-        cudaMalloc(&d_rough, rough_cells * sizeof(float));
-        cudaMemcpy(d_rough, h_roughness, rough_cells * sizeof(float), cudaMemcpyHostToDevice);
-    }
 
     // Elevation map: optional; without it, or with both of its weights 0, the ground is flat.
     GroundModel ground = *h_ground;
@@ -509,13 +445,6 @@ extern "C" void launch_mppi_gpu(
         max_steer, max_accel, wheelbase, ref_point_lr,
         final_w, final_l,
         influence_radius_param, cbf_weight_param, decay_rate_param,
-        d_obs_costmap, obs_rows, obs_cols,
-        obs_res, obs_x_min, obs_y_min,
-        use_obstacle_costmap ? obstacle_costmap_weight : 0.0f,
-        d_rough, rough_rows, rough_cols,
-        rough_res, rough_x_min, rough_y_min,
-        use_roughness ? roughness_weight : 0.0f,
-        obs_speed_scaled,
         ground
     );
 
@@ -526,7 +455,5 @@ extern "C" void launch_mppi_gpu(
 
     cudaFree(d_state); cudaFree(d_u); cudaFree(d_noise);
     cudaFree(d_path); cudaFree(d_costs); cudaFree(d_obs);
-    if (d_obs_costmap) cudaFree(d_obs_costmap);
-    if (d_rough) cudaFree(d_rough);
     if (d_height) cudaFree(d_height);
 }

@@ -108,8 +108,8 @@ bool receiveIncoming(SOCKET sock, IncomingPacket& out, int timeout_ms) {
         out.state.yaw   = p.yaw;
         out.state.v     = p.v;
         out.state.valid = p.valid;
-        out.n_weights   = p.n_weights < 0 ? 0 : (p.n_weights > 8 ? 8 : p.n_weights);
-        for (int i = 0; i < out.n_weights; ++i) out.w[i] = p.w[i];
+        std::memcpy(out.w, p.w, sizeof(out.w));
+        out.has_weights = true;
         out.kind = IncomingPacket::STATE;
         return true;
     }

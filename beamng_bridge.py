@@ -2,8 +2,8 @@
 beamng_bridge.py - BeamNG.tech <-> C++ MPPI bridge script
 
 Flow:
-  1) Automatically launches the C++ MPPI exe (MppiCpp.exe) in "beamng" mode
-     (no need to run it separately by hand)
+  1) Builds the run's scenario (the obstacle list and the elevation map) and launches the
+     C++ MPPI exe (MppiCpp.exe) in "beamng" mode with it (no need to run it by hand)
   2) Opens BeamNG.tech, spawns the vehicle at the start of the reference path
   3) In a loop:
      - Reads the real vehicle state from BeamNG (x, y, yaw, v)
@@ -26,25 +26,15 @@ import subprocess
 import time
 import csv
 import json
-import shutil
 import importlib.util
 
 import beamngpy
+import numpy as np
 from beamngpy import BeamNGpy, Scenario, Vehicle, ProceduralCube
 
 from beamng_frame import cylinder, middle_state, reported_node
-from roughness import load_roughness_zones, terrain_height
-from make_beamng_scenario import build as build_scenario, master_path, read_master
-
-# ============ SCENARIO ============
-# config.json OBSTACLES_FILE (data/beamng_rl/scenario.json) is the master: obstacle circles
-# + roughness zones (beamng-rl, Log/26). The MPPI layers are rebuilt from it right here, on
-# every start, so editing scenario.json is all a new layout takes. The bridge spawns these
-# obstacles and builds the heightmap from these zones; the C++ reads the same file and the
-# layers through the same config.json. (The TOK 2026 paper setup is commit 8d726bb.)
-build_scenario()
-SCENARIO_FILE = master_path()
-OBSTACLES, ROUGHNESS = read_master(SCENARIO_FILE)
+from make_beamng_scenario import build as build_scenario
+from rl_scenarios import ground_height
 
 # ============ USER SETTINGS ============
 BNG_HOME = r"D:\BeamNG.tech.v0.38.5.0"   # folder containing tech.key
@@ -56,12 +46,18 @@ MPPI_EXE = "MppiCpp.exe"
 CPP_LISTEN_PORT = 5005
 PY_LISTEN_PORT  = 5006
 
-# Every run gets its own timestamped folder (with a copy of the scenario.json it drove,
-# since that file gets edited), so nothing is ever overwritten. MPPI_RUNS_DIR overrides it.
+# Every run gets its own timestamped folder, so nothing is ever overwritten: the scenario it
+# drove (scenario.json and elevation.csv, built at the start of main) and its log.
+# MPPI_RUNS_DIR overrides it.
 RUNS_DIR = os.environ.get("MPPI_RUNS_DIR") or os.path.join(
     "runs", "beamng_rl", time.strftime("%Y%m%d_%H%M%S"))
 
 # Usage:  python beamng_bridge.py
+# The scenario: config.json OBSTACLES_FILE (data/beamng_rl/scenario.json), obstacle circles and
+# roughness zones in the MPPI frame. Every start builds the MPPI's scenario from it
+# (make_beamng_scenario.py) and puts the same obstacles and the same ground into BeamNG, so
+# editing scenario.json is all a new layout takes. (The TOK 2026 paper setup is commit 8d726bb.)
+#
 # The simulation always runs in real time and the controller has to keep up (solve < 50 ms),
 # as on the real car (Log/26). The paused step mode was removed on 2026-11-28 (Log/39).
 
@@ -82,18 +78,11 @@ with open("config.json", 'r') as f:
 # --- PATH SELECTION ---
 PATH_CSV = data["REF_PATH_FILE"]
 
-# Uneven terrain: the heightmap built from the master's roughness zones, loaded after spawn
-# calibration. On by default (the zones are the point); MPPI_ROUGH=0 for flat ground.
+# Uneven terrain: the ground of the scenario's roughness zones, loaded after spawn calibration.
+# On by default (the zones are the point); MPPI_ROUGH=0 = flat ground, for BeamNG and the MPPI.
 ROUGH_TERRAIN = os.environ.get("MPPI_ROUGH", "1") == "1"
-# Layer weights the C++ reads from this same config.json (printed at start-up).
-W_OBS = data.get("OBSTACLE_COSTMAP_WEIGHT", 0.0)
-W_ROUGH = data.get("ROUGHNESS_COST_WEIGHT", 0.0)
 TERRAIN_CFG = data.get("TERRAIN", {"size": 256, "resolution": 1.0,
                                    "z_max": 1.0, "material": "Dirt"})
-
-# Obstacles come from the same master the C++ CBF reads (OBSTACLES, loaded above), in the
-# MPPI frame as [x, y, r] circles. They are spawned physically here so that the MPPI, which
-# avoids them via the CBF, and the real car, which collides with them, agree.
 
 # Effective steering angle [rad] at full lock (steering=1.0) for the BeamNG etk800.
 MAX_STEER_RAD = data["max_steer_abs"]  # rad 
@@ -157,8 +146,9 @@ def accel_to_throttle_brake(accel_cmd, v, _state=[0.0]):
         brake = min(-u, 1.0)
     return throttle, brake
 
-# Launches the C++/CUDA MPPI (MppiCpp.exe in "beamng" mode); it reads config.json itself.
-def launch_mppi(cpp_listen_port, py_send_port):
+# Launches the C++/CUDA MPPI (MppiCpp.exe in "beamng" mode) with the folder of its scenario; it
+# reads config.json itself.
+def launch_mppi(cpp_listen_port, py_send_port, scenario_dir):
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     exe_path = os.path.join(script_dir, MPPI_EXE)
@@ -166,7 +156,8 @@ def launch_mppi(cpp_listen_port, py_send_port):
         print(f"[Bridge] ERROR: MPPI exe not found: {exe_path}")
         print("[Bridge] Build the C++ project first (build.bat).")
         return None
-    cmd = [exe_path, str(cpp_listen_port), str(py_send_port), "beamng"]
+    cmd = [exe_path, str(cpp_listen_port), str(py_send_port), "beamng",
+           scenario_dir.replace("\\", "/")]
 
     print(f"[Bridge] Launching: {' '.join(cmd)}")
     # stdout/stderr shared with this terminal; controller logs appear here.
@@ -194,11 +185,11 @@ def full_stop(vehicle, bng, ticks=40):
 
 
 # ======================================================================
-# UNEVEN TERRAIN  -  the master's roughness zones -> BeamNG heightmap
+# UNEVEN TERRAIN  -  the scenario's roughness zones -> BeamNG heightmap
 # ======================================================================
-# The physical ground. The MPPI sees the same zones only as a cost, through the roughness
-# layer (config.json ROUGHNESS_FILE); its model stays flat. In the TOK 2026 paper this was
-# a simulator-only disturbance that no controller saw (commit 8d726bb).
+# The physical ground, from the function that also makes the MPPI's elevation map
+# (rl_scenarios.ground_height, Log/78). In the TOK 2026 paper this was a simulator-only
+# disturbance that no controller saw (commit 8d726bb).
 def _load_terrain_importer():
     """Load Terrain_Importer in ISOLATION (beamngpy.tools/__init__ pulls in fastapi)."""
     p = os.path.join(os.path.dirname(beamngpy.__file__), "tools", "terrain_import.py")
@@ -223,11 +214,11 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
     """Build the physical BeamNG ground from the MPPI-frame roughness zones.
 
     Every heightmap pixel is mapped world -> MPPI with the bridge's OWN world_to_mppi
-    transform before terrain_height is evaluated, so the bumps land on the MPPI
-    coordinates of the master scenario.json - the same frame the controller drives in.
+    transform before ground_height is evaluated, so the bumps land on the MPPI
+    coordinates of the scenario - the same frame the controller drives in.
 
-    Returns True if the terrain was loaded. On any failure the caller can simply carry
-    on with flat ground; nothing else in the control loop depends on this.
+    Returns True if the terrain was loaded. A failed import ends the run: the MPPI has these
+    bumps in its map, so the car would slow down and turn for ground that is not there.
     """
     size = int(terrain_cfg.get("size", 256))
     scale = float(terrain_cfg.get("resolution", 1.0))
@@ -236,19 +227,11 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
     bmp = _bounding_square(N)
     half = 0.5 * bmp * scale             # terrain extent [-half, half]
 
-    data_grid = {}
-    zmin, zmax = 1e9, -1e9
-    for i in range(N):
-        wx = -half + i * scale
-        row = {}
-        for j in range(N):
-            wy = -half + j * scale
-            mx, my, _ = world_to_mppi(wx, wy, 0.0)
-            h = max(-zclamp, min(zclamp, terrain_height(mx, my, zones)))
-            row[j] = h
-            zmin = min(zmin, h)
-            zmax = max(zmax, h)
-        data_grid[i] = row
+    w = -half + np.arange(N) * scale
+    mx, my, _ = world_to_mppi(*np.meshgrid(w, w, indexing="ij"), 0.0)
+    H = np.clip(ground_height(mx, my, zones), -zclamp, zclamp)
+    zmin, zmax = float(H.min()), float(H.max())
+    data_grid = {i: dict(enumerate(row)) for i, row in enumerate(H.tolist())}   # [x][y]
 
     if zmax - zmin < 1e-6:
         print("[Bridge] Roughness field is flat (no zones?) - terrain import skipped.")
@@ -276,10 +259,13 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
             "end end")
         print(f"[Bridge] Ground material -> {material}.")
 
-    # Drop the car onto the new ground (MPPI is 2-D, so z does not affect tracking).
+    # Put the car back on its start, 0.5 m above the highest ground within 3 m, as the RL
+    # environment does (beamng_cars.setup_ground): a higher drop dents the car (Log/41) and
+    # turned it by 8 deg here (Log/80). The imported ground sits at H - zmin.
     for _ in range(10):
         bng.control.step(1, wait=True)
-    vehicle.teleport(pos=(spawn_pos[0], spawn_pos[1], spawn_pos[2] + zmax + 1.0),
+    top = float(H[np.hypot(mx, my) < 3.0].max()) - zmin
+    vehicle.teleport(pos=(spawn_pos[0], spawn_pos[1], spawn_pos[2] + top),
                      rot_quat=spawn_quat, reset=True)
     for _ in range(30):
         vehicle.control(throttle=0.0, brake=0.0, steering=0.0)
@@ -292,11 +278,12 @@ def main():
     # was taken under which settings (see Log/13 on frame sync).
     print(f"[Bridge] DRAW_TRAJECTORY = {int(DRAW_TRAJECTORY)} | PROFILE = {int(PROFILE_LOOP)}")
     # (main() has its own local 'data' - the UDP packet - so no config reads in here.)
-    print(f"[Bridge] Scenario = {os.path.relpath(SCENARIO_FILE)} | rough ground = "
-          f"{int(ROUGH_TERRAIN)} | w_obs = {W_OBS:g}, w_rough = {W_ROUGH:g} | logs -> {RUNS_DIR}")
+    print(f"[Bridge] rough ground = {int(ROUGH_TERRAIN)} | logs -> {RUNS_DIR}")
 
-    # --- Launch C++ MPPI exe ---
-    mppi_proc = launch_mppi(CPP_LISTEN_PORT, PY_LISTEN_PORT)
+    # --- The run's scenario, then the C++ MPPI exe that loads it ---
+    run_dir = os.path.abspath(RUNS_DIR)
+    obstacles, zones = build_scenario(run_dir, flat=not ROUGH_TERRAIN)
+    mppi_proc = launch_mppi(CPP_LISTEN_PORT, PY_LISTEN_PORT, run_dir)
     if mppi_proc is None:
         return
 
@@ -337,12 +324,12 @@ def main():
                              rot_quat=(0.0, 0.0, 0.0, 1.0))
 
         # --- Physical obstacles, which must be added before scenario.make ---
-        # config OBSTACLES are in the MPPI frame; map to BeamNG world with the
+        # The scenario's obstacles are in the MPPI frame; map to BeamNG world with the
         # nominal spawn transform (spawn at origin, identity quaternion ->
         # pos_rotation=+90deg, so MPPI (x,y) -> world (y, -x)). Circle->cylinder,
         # rectangle->cube. The +90deg rotation swaps the rect's w/h extents.
         OBS_HEIGHT = 2.0
-        for oi, obs in enumerate(OBSTACLES):
+        for oi, obs in enumerate(obstacles):
             ox, oy = obs[0], obs[1]
             wx, wy = oy, -ox                      # MPPI -> BeamNG world
             if len(obs) == 3:                     # circle: [x, y, r]
@@ -353,8 +340,8 @@ def main():
                 scenario.add_procedural_mesh(ProceduralCube(
                     pos=(wx, wy, OBS_HEIGHT / 2.0), size=(h, w, OBS_HEIGHT),
                     name=f"obstacle_{oi}"))
-        if OBSTACLES:
-            print(f"[Bridge] Spawned {len(OBSTACLES)} physical obstacle(s) in BeamNG")
+        if obstacles:
+            print(f"[Bridge] Spawned {len(obstacles)} physical obstacle(s) in BeamNG")
 
         scenario.make(bng)
 
@@ -502,31 +489,21 @@ def main():
             print("[Bridge] WARNING: Vehicle is not at the zero point after teleport!")
             print("[Bridge] Continuing anyway (MPPI will use the real state)")
 
-        # --- Uneven terrain (optional, MPPI_ROUGH=1) ---
-        # Must come after calibration: the heightmap is aligned with world_to_mppi.
-        # These are the physical bumps, built from the master's zones (not from the CSV).
-        # The MPPI never sees the heights; it sees the zones only as the roughness cost
-        # layer (ROUGHNESS_FILE, made by make_beamng_scenario.py), Log/28.
-        if ROUGH_TERRAIN:
-            zones = load_roughness_zones(ROUGHNESS)
-            if zones:
-                try:
-                    import_roughness_terrain(
-                        bng, vehicle, zones, TERRAIN_CFG, world_to_mppi,
-                        spawn_pos=(x_spawn, y_spawn, 0.5),
-                        spawn_quat=(qx, qy, qz, qw))
-                except Exception as e:
-                    print(f"[Bridge] Terrain import failed ({e}) - continuing on flat ground.")
-            else:
-                print("[Bridge] The scenario has no roughness zones - flat ground.")
+        # --- Uneven terrain (MPPI_ROUGH=0: none) ---
+        # Must come after calibration: the heightmap is aligned with world_to_mppi. The MPPI has
+        # the same heights in its elevation map.
+        if zones:
+            import_roughness_terrain(
+                bng, vehicle, zones, TERRAIN_CFG, world_to_mppi,
+                spawn_pos=(x_spawn, y_spawn, 0.5), spawn_quat=(qx, qy, qz, qw))
         else:
-            print("[Bridge] Flat ground (MPPI_ROUGH=0).")
+            print("[Bridge] Flat ground (MPPI_ROUGH=0, or no roughness zones in the scenario).")
 
         # --- Is the C++ MPPI exe still running? ---
         if mppi_proc.poll() is not None:
             print(f"[Bridge] ERROR: MPPI exe exited unexpectedly "
                   f"(exit={mppi_proc.returncode}).")
-            print("[Bridge] Check config.json, data/ovalpath.csv and data/costmap.csv.")
+            print(f"[Bridge] Check config.json, {PATH_CSV} and the scenario in {RUNS_DIR}.")
             return
 
         # --- realtime switch (startup above ran deterministic on purpose) ---
@@ -551,8 +528,6 @@ def main():
         last_print_step = 0
 
         # --- Per-step trajectory log (diagnostics only; no effect on driving) ---
-        os.makedirs(RUNS_DIR, exist_ok=True)
-        shutil.copy(SCENARIO_FILE, RUNS_DIR)    # the layout this run drove, next to its log
         run_log_name = os.path.join(RUNS_DIR, "run_log_cpp_realtime.csv")
         run_log = open(run_log_name, "w", newline="")
         run_log.write("step,t,solve_ms,mx,my,myaw_deg,v,min_dist,ref_x,ref_y,"

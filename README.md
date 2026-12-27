@@ -34,7 +34,8 @@ obstacles are a separate **list** of circles: the MPPI's barrier avoids them, an
 
 All RL settings are in `rl_config.json`; the command lines take only what changes from run to run
 (a run's name, a track, a model). Policies trained before the elevation map (until Log/77: the
-weights of a step and a roughness layer) need the code of commit `5452bb7`.
+weights of a step and a roughness layer) need the code of commit `5452bb7`; the layers themselves were
+last in commit `fe0b253`.
 
 ## Layout
 
@@ -51,11 +52,10 @@ weights of a step and a roughness layer) need the code of commit `5452bb7`.
 
 | File | Role |
 |------|------|
-| `beamng_bridge.py` | starts BeamNG and `MppiCpp.exe` and drives the run (still with the roughness and obstacle layers) |
+| `beamng_bridge.py` | starts BeamNG and `MppiCpp.exe` and drives the run with the weights of `config.json` (no PPO) |
 | `beamng_frame.py` | which point of the car BeamNG reports and how big its cylinders come out, for the bridge and the RL environment |
 | `data/beamng_rl/scenario.json` | the scenario: obstacle circles and roughness zones; edit this one |
-| `make_beamng_scenario.py` | builds the controller's obstacle and roughness layers (CSV) from `scenario.json` |
-| `roughness.py` | roughness zones → BeamNG heightmap |
+| `make_beamng_scenario.py` | builds the controller's scenario (obstacle list and elevation map) from `scenario.json` into the run's folder, and `preview.png` |
 | `analyze_run.py` | plots a BeamNG run log |
 
 **RL in BeamNG** (in reading order)
@@ -64,7 +64,7 @@ weights of a step and a roughness layer) need the code of commit `5452bb7`.
 |------|------|
 | `rl_config.json`, `rl_settings.py` | every RL setting, each key explained in the file's `_comments` block; every training keeps a copy in its run folder |
 | `rl_task.py` | the task: decision period, reward, episode rules, collision check, observation grid, the MPPI's UDP protocol |
-| `rl_scenarios.py`, `data/beamng_rl/tracks/` | the ground of a track (elevation map; also the older cost layers); track files and the generator that writes them: `train/` (200 training tracks: layout seeds 100–199 of profile `genis`, 300–399 of `yama`), `test/` (40 test tracks the training never sees: seeds 2000–2019 and 2100–2119); `yama` tracks have very rough patches on the road with smooth ground beside them, `t2014.json` (Log/50) |
+| `rl_scenarios.py`, `data/beamng_rl/tracks/` | the ground of a track (BeamNG's terrain and the elevation map come from the same function); track files and the generator that writes them: `train/` (200 training tracks: layout seeds 100–199 of profile `genis`, 300–399 of `yama`), `test/` (40 test tracks the training never sees: seeds 2000–2019 and 2100–2119); `yama` tracks have very rough patches on the road with smooth ground beside them, `t2014.json` (Log/50) |
 | `beamng_cars.py` | BeamNG with 8 cars, each driven by its own `MppiCpp.exe`: cars, obstacles, heightmap, real time |
 | `beamng_rl_env.py` | the environment: 8 cars = 8 parallel environments, reward and observation every 0.5 s |
 | `train_beamng.py` | PPO training |
@@ -76,7 +76,7 @@ weights of a step and a roughness layer) need the code of commit `5452bb7`.
 | File | Role |
 |------|------|
 | `kinematic_sim.py`, `stall_test.py` | the MPPI on a kinematic plant (no simulator, no RL): stall test cases |
-| `experiments/` | measurements behind the logs: `beamng_speed_test.py` (how fast BeamNG runs the loop, Log/38, 40, 53), `beamng_headroom.py` and `headroom_analyze.py` (do per-layout weights pay off, Log/41) |
+| `experiments/` | a measurement behind the logs: `beamng_speed_test.py` (how fast BeamNG runs the loop, Log/38, 40, 53) |
 
 ## Build
 
@@ -88,7 +88,7 @@ Needs CMake, Visual Studio 2022 and CUDA. `build.bat` makes a Release build of
 BeamNG (set `BNG_HOME` / `BNG_USER` at the top of `beamng_bridge.py` and `beamng_cars.py`):
 
 ```sh
-python beamng_bridge.py      # real time, rough ground; the controller sees both layers
+python beamng_bridge.py      # real time, rough ground; the controller has its elevation map
 python analyze_run.py        # plots the newest run in runs/beamng_rl/<timestamp>/
 ```
 

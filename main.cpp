@@ -40,28 +40,10 @@ double vehicle_width;
 double vehicle_length;
 double vehicle_safety_margin;
 
-// Obstacles for the MPPI CBF: exact [x,y,r] circles from OBSTACLES_FILE (the scenario
-// master, data/beamng_rl/scenario.json), rather than from config.json.
-std::vector<Obstacle> config_obstacles;
-std::string obstacles_filepath;
-
 std::string ref_path_filepath;
 
-// Obstacle costmap grid: reference-path extent +/- GRID_MARGIN, at GRID_RESOLUTION
-// metres per cell. The bounds must match rl_scenarios.py exactly. The grid adds
-// cost on top of the analytic CBF rather than replacing it; weight 0 disables it.
-double      grid_resolution;
-double      grid_margin;
-std::string obstacle_costmap_filepath;
-double      obstacle_costmap_weight;
-
-// Roughness layer (soft, scaled by v^2), same grid convention as the obstacle costmap.
-// Absent file or weight 0 disables it, which keeps the paper configuration unchanged.
-std::string roughness_filepath;
-double      roughness_cost_weight;
-
 // The car on the elevation map (Log/78) and the costs of vibration and of ground it cannot
-// cross. The map itself comes with a scenario (server mode).
+// cross. The map itself and the obstacles come with a scenario (LoadScenario).
 CarOnGround car_on_ground;
 double vibration_weight;
 double impassable_ground_cost;
@@ -124,15 +106,6 @@ void ReadConfig() {
 
     ref_path_filepath = cfg["REF_PATH_FILE"];
 
-    // Obstacle costmap: additive cost on top of the CBF below; weight 0 turns it off.
-    grid_resolution           = cfg.value("GRID_RESOLUTION", 1.0);
-    grid_margin               = cfg.value("GRID_MARGIN", 10.0);
-    obstacle_costmap_filepath = cfg.value("OBSTACLE_COSTMAP_FILE", std::string(""));
-    obstacle_costmap_weight   = cfg.value("OBSTACLE_COSTMAP_WEIGHT", 0.0);
-
-    roughness_filepath    = cfg.value("ROUGHNESS_FILE", std::string(""));
-    roughness_cost_weight = cfg.value("ROUGHNESS_COST_WEIGHT", 0.0);
-
     // The car on the elevation map
     {
         const auto& c = cfg["CAR_ON_GROUND"];
@@ -157,23 +130,6 @@ void ReadConfig() {
     }
     vibration_weight       = cfg["VIBRATION_WEIGHT"];
     impassable_ground_cost = cfg["IMPASSABLE_GROUND_COST"];
-
-    // Obstacles for the CBF: exact circles from OBSTACLES_FILE. Either the scenario master
-    // (data/beamng_rl/scenario.json, an object whose "obstacles" key holds [x,y,r] or
-    // [x,y,w,h] entries; one file for obstacles and roughness zones) or a plain array of
-    // such entries. These no longer live in config.json.
-    config_obstacles.clear();
-    obstacles_filepath = cfg.value("OBSTACLES_FILE", std::string(""));
-    if (!obstacles_filepath.empty()) {
-        std::ifstream of(obstacles_filepath);
-        if (!of.is_open()) {
-            throw std::runtime_error("can not open obstacles file: " + obstacles_filepath +
-                                     " - check config.json OBSTACLES_FILE.");
-        }
-        const json obs = json::parse(of);
-        config_obstacles = parseObstacles(obs.is_object() ? obs.value("obstacles", json::array())
-                                                          : obs);
-    }
 }
 
 
@@ -223,8 +179,7 @@ MatrixXd loadRefPath(const std::string& filepath) {
 }
 
 
-// Load a layer grid CSV (row-major floats, no header) from make_beamng_scenario.py or
-// rl_scenarios.py.
+// Load the elevation map (CSV, row-major floats, no header) that rl_scenarios.py wrote.
 // Returns false if the file is missing or ragged.
 bool loadGrid(const std::string& filepath, std::vector<float>& out,
               int& rows, int& cols) {
@@ -253,64 +208,53 @@ bool loadGrid(const std::string& filepath, std::vector<float>& out,
 
 
 // ==========================================================================
-// Server mode (RL environment): a ResetPacket names a directory holding scenario.json,
-// written by rl_scenarios.py for every episode:
-//   {"obstacles": [[x, y, r], ...],
-//    "grid": {"res": 0.5, "x_min": -40.0, "y_min": -10.0},
-//    "obstacle_layer_file": ".../obstacle_layer.csv",
-//    "roughness_layer_file": ".../roughness_layer.csv",
-//    "ref_path_file": "data/ovalpath.csv",              (optional)
-//    "obstacle_layer_speed_scaled": true,               (optional, Log/60: the step layer)
-//    "elevation_file": ".../elevation.csv",             (optional, Log/78: heights at the
-//    "elevation_grid": {"res", "x_min", "y_min"},        corners of its own grid)
-//    "mppi_seed": 12345}                                (optional)
-// Both layers share the grid. The layer weights are not part of the scenario; they come
-// with every StateWeightsPacket. mppi_seed restarts the sampling noise, so the same
-// scenario gives the same run whatever came before it in this process.
+// A scenario is a folder: the obstacles and the ground of one track, written by rl_scenarios.py
+// (ScenarioGenerator.write). The bridge names its folder on the command line; in server mode (RL
+// environment) a ResetPacket names a new one for every episode. Its scenario.json:
+//   {"obstacles": [[x, y, r], ...],                    the CBF's list
+//    "elevation_file": ".../elevation.csv",            the elevation map (Log/78): heights [m]
+//    "elevation_grid": {"res", "x_min", "y_min"},      at the corners of this grid
+//    "ref_path_file": "data/ovalpath.csv",             (optional)
+//    "mppi_seed": 12345}                               (optional)
+// mppi_seed restarts the sampling noise, so the same scenario gives the same run whatever came
+// before it in this process.
 // ==========================================================================
-float g_w_obstacle = 0.0f;   // last layer weights received, kept across a reset
-float g_w_rough    = 0.0f;
-
-bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err,
-                  long long& noise_seed) {
+bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err) {
     const std::string path = dir + "/scenario.json";
-    std::ifstream f(path);
-    if (!f.is_open()) { err = "can not open " + path; return false; }
-    json sc;
-    try { sc = json::parse(f); }
-    catch (const std::exception& e) { err = std::string("bad json: ") + e.what(); return false; }
+    try {
+        std::ifstream f(path);
+        if (!f.is_open()) throw std::runtime_error("can not open it");
+        const json sc = json::parse(f);
 
-    if (sc.contains("ref_path_file")) {
-        try { mppi.set_ref_path(loadRefPath(sc["ref_path_file"].get<std::string>())); }
-        catch (const std::exception& e) { err = e.what(); return false; }
+        if (sc.contains("ref_path_file")) {
+            mppi.set_ref_path(loadRefPath(sc["ref_path_file"].get<std::string>()));
+        }
+        mppi.set_obstacles(parseObstacles(sc.at("obstacles")));
+
+        const std::string map_file = sc.at("elevation_file").get<std::string>();
+        std::vector<float> height;
+        int rows = 0, cols = 0;
+        if (!loadGrid(map_file, height, rows, cols)) {
+            throw std::runtime_error("bad elevation map " + map_file);
+        }
+        const json& g = sc.at("elevation_grid");
+        mppi.set_elevation(height, rows, cols, g.at("res").get<float>(),
+                           g.at("x_min").get<float>(), g.at("y_min").get<float>());
+
+        const long long noise_seed = sc.value("mppi_seed", -1LL);
+        if (noise_seed >= 0) mppi.reset((unsigned int)noise_seed);
+        else                 mppi.reset();
+        return true;
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
     }
-    mppi.set_obstacles(parseObstacles(sc.value("obstacles", json::array())));
-
-    const json g = sc.value("grid", json::object());
-    const float res = g.value("res", 1.0f), x_min = g.value("x_min", 0.0f), y_min = g.value("y_min", 0.0f);
-    std::vector<float> grid;
-    int rows = 0, cols = 0;
-    const std::string obs_file = sc.value("obstacle_layer_file", std::string(""));
-    if (!obs_file.empty() && !loadGrid(obs_file, grid, rows, cols)) { err = "bad grid " + obs_file; return false; }
-    mppi.set_obstacle_costmap(grid, rows, cols, res, x_min, y_min, g_w_obstacle);   // no file: none
-    mppi.set_obstacle_costmap_speed_scaled(sc.value("obstacle_layer_speed_scaled", false));
-    const std::string rough_file = sc.value("roughness_layer_file", std::string(""));
-    grid.clear(); rows = cols = 0;
-    if (!rough_file.empty() && !loadGrid(rough_file, grid, rows, cols)) { err = "bad grid " + rough_file; return false; }
-    mppi.set_roughness_map(grid, rows, cols, res, x_min, y_min, g_w_rough);
-    const std::string elev_file = sc.value("elevation_file", std::string(""));
-    grid.clear(); rows = cols = 0;
-    if (!elev_file.empty() && !loadGrid(elev_file, grid, rows, cols)) { err = "bad grid " + elev_file; return false; }
-    const json e = sc.value("elevation_grid", json::object());
-    mppi.set_elevation(grid, rows, cols, e.value("res", 1.0f), e.value("x_min", 0.0f), e.value("y_min", 0.0f));
-    noise_seed = sc.value("mppi_seed", -1LL);
-    return true;
 }
 
 
 // ==========================================================================
 // Control loop, shared by the BeamNG bridge and the RL environment:
-//   1) receive the vehicle state (optionally with cost-layer weights)
+//   1) receive the vehicle state (from the RL environment with the five cost weights)
 //   2) compute the optimal control with MPPI
 //   3) send the control back
 // No vehicle dynamics are simulated here; the plant is BeamNG or the Python environment.
@@ -357,10 +301,7 @@ void SimulateBeamNG(MPPIController& mppi, SOCKET serverSocket, SOCKADDR_IN destA
             ctrl_pkt = ControlPacket{};
             if (server) {
                 std::string err;
-                long long noise_seed = -1;
-                bool ok = LoadScenario(in.scenario_dir, mppi, err, noise_seed);
-                if (noise_seed >= 0) mppi.reset((unsigned int)noise_seed);
-                else                 mppi.reset();
+                bool ok = LoadScenario(in.scenario_dir, mppi, err);
                 ctrl_pkt.reset = ok ? 2 : -1;     // 2 = scenario loaded, -1 = load failed
                 if (!ok) std::cerr << "[Server] Scenario load failed: " << err << std::endl;
                 else if (++episodes % 50 == 0)
@@ -382,20 +323,11 @@ void SimulateBeamNG(MPPIController& mppi, SOCKET serverSocket, SOCKADDR_IN destA
             std::cout << "[BeamNG] Bridge sent stop signal (valid=0). Exiting." << std::endl;
             break;
         }
-        if (in.n_weights >= 2) {
-            g_w_obstacle = (float)in.w[0];
-            g_w_rough    = (float)in.w[1];
-            mppi.set_layer_weights(g_w_obstacle, g_w_rough);
-        }
-        if (in.n_weights >= 5) {     // tracking weights (Log/60): position (x and y), yaw, speed
+        if (in.has_weights) {        // PPO's five weights, in the packet's order (UDP.h)
+            mppi.set_cbf_weight(in.w[0]);
+            mppi.set_ground_costs(in.w[1], impassable_ground_cost);
             const Vector4d w_track(in.w[2], in.w[2], in.w[3], in.w[4]);
             mppi.set_tracking_weights(w_track, w_track);      // terminal = stage (user's choice)
-        }
-        if (in.n_weights >= 6) {     // vibration on the elevation map (Log/78)
-            mppi.set_ground_costs(in.w[5], impassable_ground_cost);
-        }
-        if (in.n_weights >= 7) {     // the obstacles' barrier (Log/79)
-            mppi.set_cbf_weight(in.w[6]);
         }
 
         State x0;
@@ -475,7 +407,8 @@ int main(int argc, char* argv[]) {
         cpp_listen_port = std::stoi(argv[1]);
         py_send_port    = std::stoi(argv[2]);
     }
-    // Third argument "server": RL environment (scenario reloads, no timeout, no step cap).
+    // Third argument: "server" = RL environment (ResetPackets bring the scenarios, no timeout,
+    // no step cap); "beamng" = the bridge, whose one scenario is the folder named after it.
     const bool server = (argc >= 4 && std::string(argv[3]) == "server");
     if (!setupUDPSender(serverSocket, destAddr, cpp_listen_port, py_send_port)) {
         return 1;
@@ -498,57 +431,27 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    std::cout << "[INFO] Obstacles: " << config_obstacles.size() << " from "
-              << (obstacles_filepath.empty() ? "(none)" : obstacles_filepath) << std::endl;
-
     // --- MPPI controller (BeamNG runs at 20 Hz, matching delta_t = 0.05 s) ---
     MPPIController mppi(
         delta_t, wheel_base, max_steer_abs, max_accel_abs,
         ref_path, horizon_step_T, number_of_samples_K,
         param_exploration, param_lambda, param_alpha,
         sigma, stage_cost_weight, terminal_cost_weight,
-        config_obstacles, influence_radius, cbf_weight, decay_rate
+        {}, influence_radius, cbf_weight, decay_rate     // {}: a scenario brings the obstacles
     );
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
     mppi.set_ref_point_lr(ref_point_lr);
     mppi.set_car_on_ground(car_on_ground);
     mppi.set_ground_costs(vibration_weight, impassable_ground_cost);
 
-    // Grid bounds convention must match rl_scenarios.py exactly.
-    const float grid_x_min = (float)(ref_path.col(0).minCoeff() - grid_margin);
-    const float grid_y_min = (float)(ref_path.col(1).minCoeff() - grid_margin);
-
-    // --- Obstacle costmap: additional cost on top of the CBF, not a replacement ---
-    if (!obstacle_costmap_filepath.empty() && obstacle_costmap_weight > 0.0) {
-        std::vector<float> obs_grid;
-        int o_rows = 0, o_cols = 0;
-        if (loadGrid(obstacle_costmap_filepath, obs_grid, o_rows, o_cols)) {
-            mppi.set_obstacle_costmap(obs_grid, o_rows, o_cols, (float)grid_resolution,
-                                      grid_x_min, grid_y_min, (float)obstacle_costmap_weight);
-            std::cout << "[INFO] Obstacle costmap: " << obstacle_costmap_filepath
-                      << "  (" << o_rows << "x" << o_cols
-                      << ", weight " << obstacle_costmap_weight << ")" << std::endl;
-        } else {
-            std::cerr << "[WARN] Obstacle costmap unreadable: " << obstacle_costmap_filepath
-                      << " - continuing WITHOUT the extra obstacle-costmap term "
-                      << "(the analytic CBF is unaffected)." << std::endl;
+    if (!server) {
+        std::string err = "no scenario folder: MppiCpp.exe <port> <port> beamng <folder>";
+        if (argc < 5 || !LoadScenario(argv[4], mppi, err)) {
+            std::cerr << "[ERROR] " << err << std::endl;
+            cleanupUDPSender(serverSocket);
+            return 1;
         }
-    }
-
-    // --- Roughness layer: soft cost scaled by v^2 ---
-    if (!roughness_filepath.empty() && roughness_cost_weight > 0.0) {
-        std::vector<float> rough;
-        int r_rows = 0, r_cols = 0;
-        if (loadGrid(roughness_filepath, rough, r_rows, r_cols)) {
-            mppi.set_roughness_map(rough, r_rows, r_cols, (float)grid_resolution,
-                                   grid_x_min, grid_y_min, (float)roughness_cost_weight);
-            std::cout << "[INFO] Roughness layer: " << roughness_filepath
-                      << "  (" << r_rows << "x" << r_cols
-                      << ", weight " << roughness_cost_weight << ")" << std::endl;
-        } else {
-            std::cerr << "[WARN] Roughness layer unreadable: " << roughness_filepath
-                      << " - continuing WITHOUT the roughness cost." << std::endl;
-        }
+        std::cout << "[INFO] Scenario: " << argv[4] << std::endl;
     }
 
     // Print the shared MPPI config so a fair comparison (same K/T/dt/L) is visible.

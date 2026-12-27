@@ -34,10 +34,10 @@ struct StatePacket {
     int32_t valid;       // 0 = not ready yet, 1 = usable
 };
 
-// Python -> C++ (state plus cost weights, sent by the RL environment)
-// Python struct format: "dddddii8d" = 112 bytes (80 bytes with 4 weights until Log/60).
-// A plain StatePacket keeps the current weights, so the bridge's 44-byte packets behave
-// exactly as before.
+// Python -> C++ (state plus the five cost weights, sent by the RL environment)
+// Python struct format: "dddddii5d" = 88 bytes. A plain StatePacket keeps the current
+// weights, so the bridge drives with config.json's.
+constexpr int N_WEIGHTS = 5;
 struct StateWeightsPacket {
     double time;
     double x;
@@ -45,10 +45,9 @@ struct StateWeightsPacket {
     double yaw;
     double v;
     int32_t valid;
-    int32_t n_weights;   // how many entries of w are meaningful
-    double w[8];         // [obstacle/step layer, roughness layer, tracking: position (x and y),
-                         //  yaw, speed (Log/60; stage = terminal), vibration on the elevation
-                         //  map (Log/78), obstacles' barrier (Log/79), unused]
+    int32_t pad;
+    double w[N_WEIGHTS];      // the obstacles' barrier (CBF), vibration, and the tracking of
+                              // position (x and y), yaw and speed: rl_task.py W_NAMES
 };
 
 // Python -> C++ (load a new scenario and restart the controller, server mode only)
@@ -62,12 +61,12 @@ struct ResetPacket {
 
 #pragma pack(pop)
 
-// One received datagram, sorted by kind. Packets are told apart by size (44 / 112 / 264).
+// One received datagram, sorted by kind. Packets are told apart by size (44 / 88 / 264).
 struct IncomingPacket {
     enum Kind { NONE, STATE, RESET } kind = NONE;
     StatePacket state{};
-    int n_weights = 0;            // > 0 only for a StateWeightsPacket
-    double w[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    bool has_weights = false;     // true only for a StateWeightsPacket
+    double w[N_WEIGHTS] = {};
     char scenario_dir[256] = {0};
 };
 

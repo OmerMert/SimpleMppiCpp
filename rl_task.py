@@ -10,7 +10,7 @@ tests (stall_test.py).
 Controller: MppiCpp.exe in server mode (main.cpp), over UDP:
   -> ResetPacket        "ii256s"     load scenario.json from a directory, restart MPPI
   <- ControlPacket      "ddddi"      reset = 2 when loaded
-  -> StateWeightsPacket "dddddii8d"  state + the weights in the order of packet_weights()
+  -> StateWeightsPacket "dddddii5d"  state + the five weights in the order of W_NAMES
   <- ControlPacket      "ddddi"      steer, accel, solve_ms
 
 Reward per control step (dt = 0.05 s):
@@ -54,7 +54,7 @@ CFG, PATH = load_cfg()
 S_PATH, NORMALS, N_PATH = path_arclength(PATH), path_normals(PATH), len(PATH)
 DT = float(CFG["delta_t"])         # 0.05 s
 
-STATE_W_FMT = "dddddii8d"          # StateWeightsPacket, 112 bytes (80, 4 weights, until Log/60)
+STATE_W_FMT = "dddddii5d"          # StateWeightsPacket, 88 bytes
 STATE_FMT = "dddddi"               # StatePacket, 44 bytes (shutdown)
 CTRL_FMT = "ddddi"                 # ControlPacket, 36 bytes
 RESET_FMT = "ii256s"               # ResetPacket, 264 bytes
@@ -97,13 +97,6 @@ def to_action(w):
     """The N_W weights -> the action that gives them (outside the range: beyond +-1)."""
     lg = np.log10(np.maximum(np.asarray(w, dtype=float), 1e-12) / W_CENTER)
     return np.where(lg < 0.0, lg / DEC_DOWN, lg / DEC_UP)
-
-
-def packet_weights(w):
-    """The N_W weights in the order of the StateWeightsPacket (UDP.h). Its first two slots, the
-    cost layers of the policies trained until Log/77, stay 0: off."""
-    obstacle, vibration, position, yaw, speed = w
-    return 0.0, 0.0, position, yaw, speed, vibration, obstacle
 
 
 # Reward coefficients
