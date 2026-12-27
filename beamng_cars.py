@@ -6,8 +6,8 @@ The BeamNG side of the RL environment (beamng_rl_env.py):
     watchdog that kills everything if BeamNG stops answering (beamngpy has no timeouts).
   * Car: one etk800 with the bridge's frame transform and control mapping (beamng_bridge.py).
   * Mppi: one MppiCpp.exe per car, in server mode on its own UDP port pair. A ResetPacket
-    loads a layout (scenario.json + layer CSVs); every control step sends the state and the
-    two layer weights and gets steering and acceleration back (protocol: rl_task.py).
+    loads a layout (scenario.json + its elevation map); every control step sends the state and
+    the cost weights and gets steering and acceleration back (protocol: rl_task.py).
   * The scene: every car on its own copy of the oval on the tech_ground level (SLOTS,
     rl_config.json beamng section), the obstacles as cylinders, the roughness zones and the
     elevation features (curbs, low blocks; Log/58) as one heightmap under all ovals.
@@ -29,9 +29,11 @@ import time
 
 import numpy as np
 from PIL import Image
-from beamngpy import ProceduralCylinder, Scenario, Vehicle
+from beamngpy import Scenario, Vehicle
 
 import rl_task as E
+from beamng_frame import cylinder, middle_state, reported_node
+from rl_scenarios import TER_RES, TER_ZCLAMP, ScenarioGenerator
 from rl_settings import RL
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
@@ -54,9 +56,6 @@ if len(SLOTS) < N_CARS:
 BASE_PORT = int(RL["beamng"]["base_port"])   # car k: MppiCpp on BASE_PORT + 2k, Python on +2k+1
 FPS = 50                                      # the bridge's realtime frame limit (Log/40)
 
-TER = CFG.get("TERRAIN", {})
-TER_RES = float(TER.get("resolution", 0.5))
-TER_ZCLAMP = float(TER.get("z_max", 1.0))
 TER_N = 511                          # 511 px of data in a 512 square: +-128 m at 0.5 m
 TER_BMP = 512
 TER_HALF = 0.5 * TER_BMP * TER_RES
@@ -189,13 +188,16 @@ class Car:
 
     def calibrate(self):                     # beamng_bridge.py "Spawn calibration"
         s = self.veh.sensors["state"]
-        self.x0, self.y0, _ = s["pos"]
         yaw0 = quat_to_yaw(*s["rotation"])
         self.yaw_off = -yaw0
         pr = -(-math.pi / 2 + yaw0)
         self.c, self.s = math.cos(pr), math.sin(pr)
+        nx, ny = reported_node(0.0, 0.0, 0.0)          # MPPI (0, 0) = where the middle stands
+        self.x0 = s["pos"][0] - self.c * nx - self.s * ny
+        self.y0 = s["pos"][1] + self.s * nx - self.c * ny
 
     def mppi_state(self):                    # beamng_bridge.py world_to_mppi + signed v
+        """(x, y, yaw, v) of the car's middle, the MPPI's state point."""
         s = self.veh.sensors["state"]
         px, py, _ = s["pos"]
         vx, vy, _ = s["vel"]
@@ -204,7 +206,8 @@ class Car:
         myaw = -(quat_to_yaw(*s["rotation"]) + self.yaw_off)
         myaw = (myaw + math.pi) % (2 * math.pi) - math.pi
         vmx, vmy = self.c * vx - self.s * vy, self.s * vx + self.c * vy
-        v = vmx * math.cos(myaw) + vmy * math.sin(myaw)
+        mx, my, myaw, v = middle_state(mx, my, myaw, vmx * math.cos(myaw) + vmy * math.sin(myaw),
+                                       vmy * math.cos(myaw) - vmx * math.sin(myaw))
         return mx, my, myaw, (0.0 if abs(v) < 0.1 else v)
 
     def command(self, steer_rad, accel, v):  # bridge: steer sign + slew, accel -> PI
@@ -220,21 +223,27 @@ class Car:
 
 def set_nominal_frame(car):
     """MPPI frame = the car's slot (identity quaternion), the frame the physical obstacles
-    and bumps were built in. Returns the measured spawn offset for the log."""
+    and bumps were built in. Returns where the car stands in it (x, y [m], yaw [deg]; ~0) for
+    the log."""
     car.veh.sensors.poll("state")
-    px, py, _ = car.veh.sensors["state"]["pos"]
-    yaw = quat_to_yaw(*car.veh.sensors["state"]["rotation"])
     car.x0, car.y0 = car.spawn[0], car.spawn[1]
     car.yaw_off = 0.0
     pr = math.pi / 2                       # -(VEHICLE_FORWARD_OFFSET + 0)
     car.c, car.s = math.cos(pr), math.sin(pr)
     car.steer, car.integ = 0.0, 0.0
-    return px - car.x0, py - car.y0, math.degrees(yaw)
+    x, y, yaw, _ = car.mppi_state()
+    return x, y, math.degrees(yaw)
 
 
 def to_world(x0, y0, mx, my):
     """The bridge's nominal transform for a car spawned at (x0, y0), identity quaternion."""
     return x0 + my, y0 - mx
+
+
+def start_pos(x0, y0, z=0.5):
+    """The position to give BeamNG so that the car's middle stands at (x0, y0), identity
+    quaternion."""
+    return (*to_world(x0, y0, *reported_node(0.0, 0.0, 0.0)), z)
 
 
 # ---------------------------------------------------------------- the car's controller
@@ -265,7 +274,7 @@ class Mppi:
                     return pkt
 
     def load(self, scn_dir, deadline_s=60.0):
-        """Load a layout (scenario.json + layer CSVs); also waits out the CUDA start-up."""
+        """Load a layout (scenario.json + its maps); also waits out the CUDA start-up."""
         pkt = struct.pack(E.RESET_FMT, E.RESET_MAGIC, 0,
                           scn_dir.replace("\\", "/").encode()[:255])
         end = time.monotonic() + deadline_s
@@ -283,9 +292,9 @@ class Mppi:
         raise RuntimeError(f"MppiCpp on port {self.port_cpp} did not answer the ResetPacket")
 
     def solve(self, t, s, w):
-        """State s = (x, y, yaw, v) and the weights w (rl_task.W_NAMES: step and roughness
-        layer, tracking position, yaw, speed; or only the first two) -> ControlPacket
-        (t, steer, accel, solve_ms, flag)."""
+        """State s = (x, y, yaw, v) and the weights w in the packet's order
+        (rl_task.packet_weights, or only its first few) -> ControlPacket (t, steer, accel,
+        solve_ms, flag)."""
         x, y, yaw, v = s
         w = [float(c) for c in w]
         self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, len(w),
@@ -309,13 +318,12 @@ def load_layout_scenario(bng, name, cars, circles):
     as the bridge."""
     scn = Scenario("tech_ground", name)
     for c in cars:
-        scn.add_vehicle(c.veh, pos=c.spawn, rot_quat=(0.0, 0.0, 0.0, 1.0))
+        scn.add_vehicle(c.veh, pos=start_pos(*c.spawn), rot_quat=(0.0, 0.0, 0.0, 1.0))
     for c in cars:
         mine = circles[c.k] if isinstance(circles, list) else circles    # per car or shared
         for oi, (ox, oy, r) in enumerate(mine):
             wx, wy = to_world(c.spawn[0], c.spawn[1], ox, oy)
-            scn.add_procedural_mesh(ProceduralCylinder(pos=(wx, wy, 1.0), radius=float(r),
-                                                       height=2.0, name=f"obs_{c.k}_{oi}"))
+            scn.add_procedural_mesh(cylinder(wx, wy, r, f"obs_{c.k}_{oi}"))
     scn.make(bng)
     bng.settings.set_deterministic(20)
     bng.scenario.load(scn)
@@ -325,33 +333,13 @@ def load_layout_scenario(bng, name, cars, circles):
     bng.control.step(10, wait=True)
 
 
-def terrain_height_np(mx, my, zones):
-    """roughness.terrain_height on arrays (same formula: windowed sum of ripples)."""
-    z = np.zeros_like(mx)
-    for (cx, cy, R, amp, wl) in zones:
-        d = np.hypot(mx - cx, my - cy)
-        w = np.where(d < R, 0.5 * (1.0 + np.cos(np.pi * np.minimum(d, R) / R)), 0.0)
-        z += amp * w * 0.5 * (np.sin(2.0 * np.pi * mx / wl) + np.sin(2.0 * np.pi * my / wl))
-    return z
-
-
-_PATH_GEN = []                     # a ScenarioGenerator on the reference path, made on first use
+_GEN = ScenarioGenerator(E.PATH)
 
 
 def ground_height_np(mx, my, zones, features=()):
-    """The ground of one oval in its MPPI frame: the bumps of its rough zones, and where an
-    elevation feature (a curb or low block, Log/58) stands, its flat top instead; beside a
-    feature the bumps fade in (rl_scenarios.fade_from_distance), as the roughness layer the
-    MPPI gets. The impassable obstacles are not in it: they are the 2 m cylinders of
-    load_layout_scenario."""
-    h = terrain_height_np(mx, my, zones)
-    if features:
-        from rl_scenarios import ScenarioGenerator, fade_from_distance
-        if not _PATH_GEN:
-            _PATH_GEN.append(ScenarioGenerator(E.PATH))
-        top, dist = _PATH_GEN[0].features_at(mx, my, features)
-        h = np.where(top > 0.0, top, h * fade_from_distance(dist))
-    return h
+    """The ground of one oval in its MPPI frame. The same function makes the MPPI's elevation
+    map (rl_scenarios.ScenarioGenerator.ground_height, Log/78)."""
+    return _GEN.ground_height(mx, my, zones, features)
 
 
 def build_heightmap_slots(zone_lists, feature_lists=None):
@@ -436,7 +424,7 @@ def setup_ground(bng, cars, hmap):
     if hmap is not None:
         H, zmin, zmax = hmap
         import_heightmap(bng, H, zmin, zmax)
-        material = TER.get("material")
+        material = CFG["TERRAIN"].get("material")
         if material and material != "Grass":            # as the bridge
             bng.control.queue_lua_command(
                 "local t = core_terrain.getTerrain(); "
@@ -446,7 +434,7 @@ def setup_ground(bng, cars, hmap):
                 "end end")
         bng.control.step(10, wait=True)
     for c in cars:
-        c.veh.teleport(pos=(c.spawn[0], c.spawn[1], ground_z(hmap, *c.spawn[:2]) + 0.5),
+        c.veh.teleport(pos=start_pos(*c.spawn[:2], ground_z(hmap, *c.spawn[:2]) + 0.5),
                        rot_quat=(0.0, 0.0, 0.0, 1.0), reset=True)
     for c in cars:
         c.veh.control(throttle=0.0, brake=0.0, steering=0.0)

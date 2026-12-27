@@ -60,6 +60,12 @@ double      obstacle_costmap_weight;
 std::string roughness_filepath;
 double      roughness_cost_weight;
 
+// The car on the elevation map (Log/78) and the costs of vibration and of ground it cannot
+// cross. The map itself comes with a scenario (server mode).
+CarOnGround car_on_ground;
+double vibration_weight;
+double impassable_ground_cost;
+
 
 // [x,y,r] circles or [x,y,w,h] rectangles (as their circumscribing circle).
 std::vector<Obstacle> parseObstacles(const json& arr) {
@@ -126,6 +132,31 @@ void ReadConfig() {
 
     roughness_filepath    = cfg.value("ROUGHNESS_FILE", std::string(""));
     roughness_cost_weight = cfg.value("ROUGHNESS_COST_WEIGHT", 0.0);
+
+    // The car on the elevation map
+    {
+        const auto& c = cfg["CAR_ON_GROUND"];
+        const auto slope = [](double degrees) { return (float)std::tan(degrees * 3.14159265358979 / 180.0); };
+        CarOnGround& car = car_on_ground;
+        car.axle_front = c["axles"][0];
+        car.axle_rear  = c["axles"][1];
+        car.half_track = 0.5f * (float)c["track"];
+        car.max_scrape = c["max_scrape"];
+        car.max_climb  = slope(c["max_climb_deg"]);
+        car.max_roll   = slope(c["max_roll_deg"]);
+        car.gz_x       = c["reported_point"][0];
+        car.gz_y       = c["reported_point"][1];
+        car.gz_rate    = c["gz_filter_rate"];
+        if (c["underbody"].size() > MAX_UNDERBODY) {
+            throw std::runtime_error("CAR_ON_GROUND: too many underbody points (MAX_UNDERBODY)");
+        }
+        car.n_under = 0;
+        for (const auto& q : c["underbody"]) {
+            car.under[car.n_under++] = {(float)q[0], (float)q[1], (float)q[2]};
+        }
+    }
+    vibration_weight       = cfg["VIBRATION_WEIGHT"];
+    impassable_ground_cost = cfg["IMPASSABLE_GROUND_COST"];
 
     // Obstacles for the CBF: exact circles from OBSTACLES_FILE. Either the scenario master
     // (data/beamng_rl/scenario.json, an object whose "obstacles" key holds [x,y,r] or
@@ -230,6 +261,8 @@ bool loadGrid(const std::string& filepath, std::vector<float>& out,
 //    "roughness_layer_file": ".../roughness_layer.csv",
 //    "ref_path_file": "data/ovalpath.csv",              (optional)
 //    "obstacle_layer_speed_scaled": true,               (optional, Log/60: the step layer)
+//    "elevation_file": ".../elevation.csv",             (optional, Log/78: heights at the
+//    "elevation_grid": {"res", "x_min", "y_min"},        corners of its own grid)
 //    "mppi_seed": 12345}                                (optional)
 // Both layers share the grid. The layer weights are not part of the scenario; they come
 // with every StateWeightsPacket. mppi_seed restarts the sampling noise, so the same
@@ -258,16 +291,18 @@ bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err
     std::vector<float> grid;
     int rows = 0, cols = 0;
     const std::string obs_file = sc.value("obstacle_layer_file", std::string(""));
-    if (!obs_file.empty()) {
-        if (!loadGrid(obs_file, grid, rows, cols)) { err = "bad grid " + obs_file; return false; }
-        mppi.set_obstacle_costmap(grid, rows, cols, res, x_min, y_min, g_w_obstacle);
-    }
+    if (!obs_file.empty() && !loadGrid(obs_file, grid, rows, cols)) { err = "bad grid " + obs_file; return false; }
+    mppi.set_obstacle_costmap(grid, rows, cols, res, x_min, y_min, g_w_obstacle);   // no file: none
     mppi.set_obstacle_costmap_speed_scaled(sc.value("obstacle_layer_speed_scaled", false));
     const std::string rough_file = sc.value("roughness_layer_file", std::string(""));
-    if (!rough_file.empty()) {
-        if (!loadGrid(rough_file, grid, rows, cols)) { err = "bad grid " + rough_file; return false; }
-        mppi.set_roughness_map(grid, rows, cols, res, x_min, y_min, g_w_rough);
-    }
+    grid.clear(); rows = cols = 0;
+    if (!rough_file.empty() && !loadGrid(rough_file, grid, rows, cols)) { err = "bad grid " + rough_file; return false; }
+    mppi.set_roughness_map(grid, rows, cols, res, x_min, y_min, g_w_rough);
+    const std::string elev_file = sc.value("elevation_file", std::string(""));
+    grid.clear(); rows = cols = 0;
+    if (!elev_file.empty() && !loadGrid(elev_file, grid, rows, cols)) { err = "bad grid " + elev_file; return false; }
+    const json e = sc.value("elevation_grid", json::object());
+    mppi.set_elevation(grid, rows, cols, e.value("res", 1.0f), e.value("x_min", 0.0f), e.value("y_min", 0.0f));
     noise_seed = sc.value("mppi_seed", -1LL);
     return true;
 }
@@ -355,6 +390,12 @@ void SimulateBeamNG(MPPIController& mppi, SOCKET serverSocket, SOCKADDR_IN destA
         if (in.n_weights >= 5) {     // tracking weights (Log/60): position (x and y), yaw, speed
             const Vector4d w_track(in.w[2], in.w[2], in.w[3], in.w[4]);
             mppi.set_tracking_weights(w_track, w_track);      // terminal = stage (user's choice)
+        }
+        if (in.n_weights >= 6) {     // vibration on the elevation map (Log/78)
+            mppi.set_ground_costs(in.w[5], impassable_ground_cost);
+        }
+        if (in.n_weights >= 7) {     // the obstacles' barrier (Log/79)
+            mppi.set_cbf_weight(in.w[6]);
         }
 
         State x0;
@@ -470,6 +511,8 @@ int main(int argc, char* argv[]) {
     );
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
     mppi.set_ref_point_lr(ref_point_lr);
+    mppi.set_car_on_ground(car_on_ground);
+    mppi.set_ground_costs(vibration_weight, impassable_ground_cost);
 
     // Grid bounds convention must match rl_scenarios.py exactly.
     const float grid_x_min = (float)(ref_path.col(0).minCoeff() - grid_margin);
@@ -514,6 +557,10 @@ int main(int argc, char* argv[]) {
               << " lambda=" << param_lambda << std::endl;
     std::cout << "[CONFIG] footprint: " << vehicle_width << " x " << vehicle_length
               << " m, safety_margin " << vehicle_safety_margin << std::endl;
+    std::cout << "[CONFIG] car on the elevation map: axles " << car_on_ground.axle_front << " / "
+              << car_on_ground.axle_rear << " m, " << car_on_ground.n_under
+              << " underbody points; per step " << vibration_weight << " x a_z^2, "
+              << impassable_ground_cost << " beyond the car's limits" << std::endl;
 
     SimulateBeamNG(mppi, serverSocket, destAddr, server);
 

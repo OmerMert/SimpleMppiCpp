@@ -5,22 +5,23 @@ One car drives the test tracks with the policy (deterministic, no exploration no
 the single-car bridge: BeamNG's window is open, the reference path is drawn in blue and the
 car's own path in red as it drives. One lap is one round; --repeats rounds per track. The
 test tracks are rl_config.json eval.track, by default the folder data/beamng_rl/tracks/test:
-40 tracks the training never sees (Log/57, Log/77). Runs whose settings copy has no eval.track
-(before Log/57) default to their training track.
-After each lap a figure shows the path driven on the track (obstacles, bumps) and, along the
-lap, the speed, the two weights the policy picked, the measured vertical acceleration and
-the distance to the obstacles. Reward and observation are those of the training: the
-settings come from the rl_config.json copy in the model's run folder.
+40 tracks the training never sees (Log/57, Log/77).
+After each lap a figure shows the path driven on the track (elevation map, obstacles) and,
+along the lap, the speed, the five weights the policy picked, the measured vertical
+acceleration and the distance to the obstacles. Reward and observation are those of the
+training: the settings come from the rl_config.json copy in the model's run folder. Models
+trained before Log/79 (weights of the step and roughness layers) need the code of commit
+5452bb7.
 
 Usage:   python eval_beamng.py --model rl_runs/beamng_ppo/final.zip     (the 40 test tracks)
          python eval_beamng.py --model rl_runs/beamng_ppo/final.zip --track t2003 --repeats 3
 Options for experiments (Log/54):
          --cars 8                several cars at once on their own copies of the track, as in
                                  training (the window follows car 0; only it is drawn)
-         --fixed 1/1 1/1/0.6/40/5
-                                 constant weights on as many cars (needs --cars): the two layer
-                                 weights (tracking weights at their centre) or all five
-                                 (step/rough/position/yaw/speed, Log/60); the others drive the
+         --fixed 200/100 200/100/0.6/40/12.5
+                                 constant weights on as many cars (needs --cars): obstacle and
+                                 vibration (tracking weights at their centre) or all five
+                                 (obstacle/vibration/position/yaw/speed); the others drive the
                                  policy; the strategies rotate between rounds
          --script <file.json>    weight programs by arc length on as many cars (Log/68), like
                                  --fixed but the weights change along the path:
@@ -49,16 +50,19 @@ from rl_settings import RL
 
 PPO_TAG = "ppo"
 EP_COLS = ("rep", "layout", "track", "car", "strategy", "outcome", "task_return", "return",
-           "progress", "time", "rough_meas", "rough_model", "near_pen", "dev_pen", "e_max",
+           "progress", "time", "rough_meas", "near_pen", "dev_pen", "e_max",
            "smooth_pen", "min_clear", "vib_max", "decisions", "hz", "err")
-# + w_<name>_mean for every weight (rl_task.W_NAMES, Log/60; w_obs_mean, w_rough_mean before)
+# + w_<name>_mean for every weight (rl_task.W_NAMES)
 FAIL = ("collision", "off_track", "stuck", "timeout", "error")
 N_BOOT = 4000
+ROUGH = 0.05     # rough ground, for the tables and figures: roughness_value (rl_scenarios) above it
+TURKISH = {"obstacle": "engel", "vibration": "titreşim", "position": "konum", "yaw": "yön",
+           "speed": "hız"}                                         # weight names in the figure
 
 
 def parse_fixed(items, centre):
-    """"a/b" (the two layer weights; tracking weights at their centre) or all of them
-    "a/b/c/d/e" (step, rough, position, yaw, speed; Log/60) -> (tag, weights)."""
+    """"a/b" (obstacle and vibration; tracking weights at their centre) or all of them
+    "a/b/c/d/e" (obstacle, vibration, position, yaw, speed) -> (tag, weights)."""
     out = []
     for it in items:
         w = [float(x) for x in it.split("/")]
@@ -72,8 +76,8 @@ def parse_fixed(items, centre):
 
 def load_scripts(path, centre):
     """Weight programs by arc length (--script, Log/68) -> [(name, program)]. A program is
-    {"default": weights, "windows": [(s0, s1, weights), ...]}; weights are 5 numbers (step,
-    rough, position, yaw, speed); "default" falls back to the centres."""
+    {"default": weights, "windows": [(s0, s1, weights), ...]}; weights are 5 numbers
+    (obstacle, vibration, position, yaw, speed); "default" falls back to the centres."""
     out = []
     for p in json.load(open(path, encoding="utf-8")):
         default = tuple(float(x) for x in p.get("default", centre))
@@ -93,14 +97,6 @@ def script_weights(program, s):
     return program["default"]
 
 
-def layer_at(gen, layer, x, y):
-    """Value of a cost layer under the car (path frame), as layer_samples indexes it."""
-    from rl_scenarios import GRID_RES
-    c = min(max(int((x - gen.x_min) / GRID_RES), 0), gen.cols - 1)
-    r = min(max(int((y - gen.y_min) / GRID_RES), 0), gen.rows - 1)
-    return float(layer[r, c])
-
-
 def training_settings(args):
     """The model's training settings: switches to the settings file its run saved (or
     --config). Must run before beamng_rl_env is imported. Returns the start action, the
@@ -112,14 +108,13 @@ def training_settings(args):
                  "give --config <file>")
     rl_settings.use(args.config or own)
     train = RL["train"]
-    # the test tracks (Log/57); copies from before Log/57 have no eval.track: their track
-    tracks = args.track or [RL["eval"].get("track") or train["track"]]
+    tracks = args.track or [RL["eval"]["track"]]                   # the test tracks (Log/57)
     return (list(train["init_action"]), bool(train["obs_hz"]),
             [t for a in tracks for t in load_tracks(a)])
 
 
 TRACE_COLS = ("t", "x", "y", "yaw", "v", "a_z", "clear", "e_lat", "s", "path_idx", "solve_ms")
-# + w_<name> for every weight (Log/60)
+# + w_<name> for every weight
 BLUE_BNG, RED_BNG = (0.1, 0.4, 1.0, 1.0), (1.0, 0.1, 0.1, 1.0)    # as beamng_bridge.py draws
 
 
@@ -139,7 +134,7 @@ def draw_line(env, k, pts, rgba):
 def write_trace(path, trace, g_ref, names):
     """The car's control loops of one lap: rec of beamng_rl_env.CarWorker + the weights."""
     rows = [(r[0], r[1], r[2], r[3], r[4], r[5] - g_ref, min(r[6], 99.0), r[7], r[8], r[9],
-             r[11], *r[12:12 + len(names)]) for r in trace]
+             r[10], *r[11:11 + len(names)]) for r in trace]
     cols = TRACE_COLS + tuple(f"w_{n}" for n in names)
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
@@ -161,30 +156,33 @@ def spans(s, mask):
     return out
 
 
-def plot_lap(T, trk, gen, layers, path, w_info, head, info, out_png):
-    """The lap on the track map (coloured by speed), a short summary, and the lap's signals
-    along the path: speed, the two layer weights, the three tracking weights (per their
-    centre), vertical acceleration, distance to obstacles. w_info = (names, centre, lo, hi)."""
+def plot_lap(T, trk, ground, path, w_info, head, info, out_png):
+    """The lap on the elevation map (coloured by speed), a short summary, and the lap's signals
+    along the path: speed, the weights per their centre (obstacle and vibration; tracking),
+    vertical acceleration, distance to obstacles. ground = the track's elevation map
+    (rl_scenarios.ground_map); w_info = (names, centre, lo, hi)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.patches import Circle
-    from rl_scenarios import GRID_RES
+    from rl_scenarios import TER_RES, roughness_value
     blue, orange, grey, ink = "#257de0", "#f47230", "#8a8a8a", "#191919"
     t, x, y, v, az, clear, s = T[:, 0], T[:, 1], T[:, 2], T[:, 4], T[:, 5], T[:, 6], T[:, 8]
     names, centre, w_lo, w_hi = w_info
     W = T[:, 11:11 + len(names)]
-    rough = np.array([layer_at(gen, layers[1], a, b) for a, b in zip(x, y)])
-    zones = spans(s, rough >= 0.05)
+    rough = roughness_value(x, y, trk["roughness"])
+    zones = spans(s, rough >= ROUGH)
     fig = plt.figure(figsize=(16, 9))
     g = fig.add_gridspec(5, 2, width_ratios=[1.3, 1.0], hspace=0.45, wspace=0.12)
 
     ax = fig.add_subplot(g[0:3, 0])
-    ext = (gen.x_min, gen.x_min + gen.cols * GRID_RES, gen.y_min, gen.y_min + gen.rows * GRID_RES)
-    ax.imshow(layers[1], origin="lower", extent=ext, cmap="Oranges", alpha=0.6,
-              vmin=0.0, vmax=max(1.0, float(layers[1].max())))
-    steps = np.ma.masked_where(layers[0] <= 0.0, layers[0])          # curb and block edges
-    ax.imshow(steps, origin="lower", extent=ext, cmap="Greys", vmin=0.0, vmax=10.0, alpha=0.8)
+    h, x0, y0 = ground
+    ext = (x0 - 0.5 * TER_RES, x0 + (h.shape[1] - 0.5) * TER_RES,
+           y0 - 0.5 * TER_RES, y0 + (h.shape[0] - 0.5) * TER_RES)
+    hm = max(0.1, 100.0 * float(np.abs(h).max()))
+    im = ax.imshow(100.0 * h, origin="lower", extent=ext, vmin=-hm, vmax=hm, alpha=0.75,
+                   cmap=LinearSegmentedColormap.from_list("zemin", ["#2a78d6", "#f7f6f3", "#c98500"]))
     for ox, oy, r in np.array(trk["obstacles"], dtype=float).reshape(-1, 3):
         ax.add_patch(Circle((ox, oy), r, facecolor="#9aa0aa", edgecolor="#3c3f46", lw=1.2, zorder=3))
     ax.plot(path[:, 0], path[:, 1], "--", color=blue, lw=1.0, label="referans yol", zorder=2)
@@ -197,18 +195,19 @@ def plot_lap(T, trk, gen, layers, path, w_info, head, info, out_png):
     ax.set_ylabel("y [m]")
     ax.legend(loc="center", fontsize=9, frameon=False)
     fig.colorbar(sc, ax=ax, orientation="horizontal", shrink=0.5, pad=0.14, label="hız [m/s]")
-    ax.set_title("Pist ve aracın gittiği yol (gri: engeller ve basamak kenarları, turuncu: engebe)",
+    fig.colorbar(im, ax=ax, shrink=0.6, pad=0.02, label="zeminin yüksekliği [cm]")
+    ax.set_title("Pist ve aracın gittiği yol (gri daireler engel; turuncu tümsek, mavi çukur)",
                  loc="left", fontsize=11)
 
     def gmean(a):
         return float(np.exp(np.log(a).mean())) if len(a) else float("nan")
-    smooth, bumpy, near = rough < 0.05, rough >= 0.05, clear < 1.0
+    smooth, bumpy, near = rough < ROUGH, rough >= ROUGH, clear < 1.0
     lines = [f"Sonuç: {info['outcome']}    tur süresi {info['time']:.1f} s    "
              f"kontrol hızı {info['hz']:.1f} Hz",
              f"Engele en yakın geçiş: {info['min_clear']:.2f} m (0'ın altı temas)",
              f"Ortalama hız {v.mean():.2f} m/s; engebede {v[bumpy].mean() if bumpy.any() else float('nan'):.2f} m/s",
              "Politikanın ağırlıkları (geometrik ortalama):"]
-    lines.append("    " + " " * 22 + " ".join(f"{n:>8}" for n in names))
+    lines.append("    " + " " * 22 + " ".join(f"{TURKISH[n]:>8}" for n in names))
     for name, m in (("düz zemin", smooth), ("engebe", bumpy), ("engel 1 m'den yakın", near)):
         if m.any():
             lines.append(f"    {name:<22} " + " ".join(f"{gmean(W[m, j]):8.3g}"
@@ -221,13 +220,11 @@ def plot_lap(T, trk, gen, layers, path, w_info, head, info, out_png):
     tx.text(0.0, 1.0, "\n".join(lines), va="top", ha="left", fontsize=11, family="monospace",
             color=ink, transform=tx.transAxes)
 
-    # layer weights (both centred at 1, same range) and tracking weights per their centre
-    lay = [(names[j], W[:, j]) for j in range(min(2, len(names)))]
-    trk_w = [(names[j], W[:, j] / centre[j]) for j in range(2, len(names))]
+    per_centre = [(TURKISH[n], W[:, j] / centre[j]) for j, n in enumerate(names)]
     rows = [("hız [m/s]", [("v", v)], None),
-            ("katman ağırlıkları", lay, (w_lo[0], centre[0], w_hi[0])),
-            ("izleme ağırlığı / merkez", trk_w,
-             (w_lo[2] / centre[2], 1.0, w_hi[2] / centre[2]) if trk_w else None),
+            ("ağırlık / merkez", per_centre[:2], (w_lo[0] / centre[0], 1.0, w_hi[0] / centre[0])),
+            ("izleme ağırlığı / merkez", per_centre[2:],
+             (w_lo[2] / centre[2], 1.0, w_hi[2] / centre[2])),
             ("dikey ivme a_z [m/s²]", [("a_z", az)], None),
             ("engele mesafe [m]", [("clear", np.minimum(clear, 3.0))], None)]
     colours = [blue, orange, "#2a9d8f", "#7b5ea7", "#c44e52"]
@@ -272,14 +269,11 @@ def run(args):
     from stable_baselines3 import PPO
     import beamng_rl_env as R
     from beamng_cars import append_row
+    from rl_scenarios import height_at, roughness_value
 
     # VecNormalize scaled only the reward in training (norm_obs=False): raw observations.
     model = PPO.load(args.model, device="cpu")
     names = R.E.W_NAMES
-    if model.action_space.shape != (len(names),):
-        sys.exit(f"{args.model} sets {model.action_space.shape[0]} weights, this code {len(names)} "
-                 f"({', '.join(names)}): models trained before Log/60 (2 weights) need the code "
-                 f"of commit bb87b0e")
     fixed = parse_fixed(args.fixed, R.BASE_W)
     scripts = load_scripts(args.script, R.BASE_W) if args.script else []
     lo, hi = R.to_weights(-np.ones(len(names))), R.to_weights(np.ones(len(names)))
@@ -352,14 +346,14 @@ def run(args):
                     drawn = len(tr)
                 for k in active:                       # what this car did in the last 0.5 s
                     w = env.workers[k]
-                    t, mx, my, _, v, _, clear, _, prog, _, _, _ = w.last
+                    t, mx, my, _, v, _, clear, _, prog, _, _ = w.last
                     append_row(dec_csv, dict(
                         rep=rep, layout=i, track=trk["name"], car=k, strategy=strat[k][0],
                         t=round(t, 3), s=round(prog, 2), v=round(v, 3),
                         **{f"w_{n}": round(float(w.weights[j]), 4) for j, n in enumerate(names)},
                         vib=round(float(env.vib[k]), 4),
-                        rough_here=round(layer_at(env.gen, w.layers[1], mx, my), 4),
-                        step_here=round(layer_at(env.gen, w.layers[0], mx, my), 4),
+                        rough_here=round(float(roughness_value(mx, my, w.zones)), 4),
+                        height_here=round(float(height_at(w.ground, mx, my)), 4),
                         clear=round(min(clear, 99.0), 3), reward=round(float(rew[k]), 4)))
                 for k in np.flatnonzero(dones):
                     info = infos[k]
@@ -378,7 +372,7 @@ def run(args):
                     info = dict(outcome=d["outcome"], time=float(d["time"]),
                                 min_clear=float(d["min_clear"]), hz=float(d["hz"]))
                     png = os.path.join(out_dir, f"lap_{trk['name']}_r{rep}_c{k}.png")
-                    plot_lap(T, trk, env.gen, w.layers, R.PATH, w_info, head, info, png)
+                    plot_lap(T, trk, w.ground, R.PATH, w_info, head, info, png)
                     print(f"  lap figure -> {png}", flush=True)
             el = (time.time() - t_start) / 60
             print(f"[{i + 1:3d}/{len(plan)} {trk['name']} rep {rep} | {el:5.1f} min] " + "  ".join(
@@ -492,8 +486,8 @@ def summarize(out_dir):
         dec = [d for d in csv.DictReader(open(dec_path)) if d["strategy"] == PPO_TAG]
         if dec:
             lines += ["", "policy weights by situation (geometric mean over 0.5 s decisions):"]
-            groups = [("smooth ground (roughness layer < 0.05)", lambda d: float(d["rough_here"]) < 0.05),
-                      ("rough ground (roughness layer >= 0.05)", lambda d: float(d["rough_here"]) >= 0.05),
+            groups = [("smooth ground", lambda d: float(d["rough_here"]) < ROUGH),
+                      ("rough ground", lambda d: float(d["rough_here"]) >= ROUGH),
                       ("obstacle within 1 m (clearance < 1)", lambda d: float(d["clear"]) < 1.0),
                       ("strong vibration (RMS >= 1 m/s^2)", lambda d: float(d["vib"]) >= 1.0)]
             dcols = [c for c in dec[0] if c.startswith("w_")]
@@ -521,9 +515,9 @@ def main():
     ex = ap.add_argument_group("for experiments")
     ex.add_argument("--cars", type=int, default=1,
                     help="cars driving at once, each on its own copy of the track (8 as in training)")
-    ex.add_argument("--fixed", nargs="+", default=[], metavar="STEP/ROUGH[/POS/YAW/SPEED]",
-                    help="constant weights on as many cars, for a comparison: the two layer "
-                         "weights, or all five (step/rough/position/yaw/speed)")
+    ex.add_argument("--fixed", nargs="+", default=[], metavar="OBST/VIB[/POS/YAW/SPEED]",
+                    help="constant weights on as many cars, for a comparison: obstacle and "
+                         "vibration, or all five (obstacle/vibration/position/yaw/speed)")
     ex.add_argument("--script", help="JSON file of weight programs by arc length (Log/68), "
                     "each on one car like --fixed (needs --cars)")
     ex.add_argument("--config", help="settings file instead of the run's rl_config.json copy")

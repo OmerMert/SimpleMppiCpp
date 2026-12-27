@@ -25,6 +25,7 @@ reward can penalise the same physical quantity. Layers are normalised: the obsta
 to [0, 1], the roughness layer to 1 for the paper's zone (A = 0.25 m, lambda = 10 m).
 """
 import argparse
+import glob
 import json
 import math
 import os
@@ -41,6 +42,13 @@ KAPPA_REF = 0.5 * 0.25 * (2.0 * math.pi / 10.0) ** 2   # paper zone, ~0.0493 1/m
 # Grid shared by both layers (C++ samples them with the same res / origin)
 GRID_RES = 0.5
 GRID_MARGIN = 10.0
+
+# BeamNG's ground: heights at the corners of a square grid TER_RES [m] wide, cut off at
+# +-TER_ZCLAMP [m] (config.json TERRAIN). The MPPI's elevation map holds the same heights at the
+# same corners (ScenarioGenerator.ground_map, Log/78).
+with open(os.path.join(PROJ, "config.json"), encoding="utf-8") as _f:
+    _TER = json.load(_f)["TERRAIN"]
+TER_RES, TER_ZCLAMP = float(_TER["resolution"]), float(_TER["z_max"])
 
 # Obstacle layer falloff: same exp(-decay * h) shape as the CBF, wider than one cell
 OBS_DECAY = 2.0
@@ -302,6 +310,29 @@ class ScenarioGenerator:
         at the curb's height wherever the bumps are (Log/58)."""
         return fade_from_distance(self.features_at(x, y, features)[1])
 
+    def ground_height(self, x, y, zones, features=()):
+        """The ground's height [m] at points x, y: the bumps of the rough zones, and where an
+        elevation feature (a curb or low block, Log/58) stands, its flat top instead; beside a
+        feature the bumps fade in (fade_from_distance), as in the roughness layer. BeamNG's
+        heightmap and the MPPI's elevation map are both made here. The impassable obstacles are
+        not in it: they are cylinders in BeamNG and a list of circles in the MPPI (CBF)."""
+        h = bump_height(x, y, zones)
+        if features:
+            top, dist = self.features_at(x, y, features)
+            h = np.where(top > 0.0, top, h * fade_from_distance(dist))
+        return h
+
+    def ground_map(self, zones, features=()):
+        """The elevation map for the MPPI (Log/78): the ground's heights at the corners of
+        BeamNG's terrain, which lie at multiples of TER_RES in the MPPI frame too (the slots are
+        whole metres). Returns (heights (rows, cols), x_min, y_min)."""
+        c0, r0 = math.floor(self.x_min / TER_RES), math.floor(self.y_min / TER_RES)
+        c1 = math.ceil((self.x_min + self.cols * GRID_RES) / TER_RES)
+        r1 = math.ceil((self.y_min + self.rows * GRID_RES) / TER_RES)
+        gx, gy = np.meshgrid(TER_RES * np.arange(c0, c1 + 1), TER_RES * np.arange(r0, r1 + 1))
+        h = np.clip(self.ground_height(gx, gy, zones, features), -TER_ZCLAMP, TER_ZCLAMP)
+        return h, c0 * TER_RES, r0 * TER_RES
+
     def elevation(self, x, y, features=(), obstacles=()):
         """The elevation map at points x, y [m above the base ground]: the highest feature
         top there, 0 elsewhere. features: the track's "elevation" list (see
@@ -331,16 +362,41 @@ class ScenarioGenerator:
                     h = np.maximum(h, np.abs(E - P[1 + di:1 + di + rows, 1 + dj:1 + dj + cols]))
         return np.minimum(h, STEP_CAP) / STEP_RUN ** 2 / KAPPA_REF
 
-    def write(self, scenario, out_dir, ref_path_file=None, first_layer="step"):
-        """Writes scenario.json + both layer CSVs for the C++ server; returns the dir.
+    def write(self, scenario, out_dir, ref_path_file=None, first_layer="step",
+              elevation_map=False):
+        """Writes scenario.json + the maps (CSV) for the C++ server; returns the dir.
 
+        elevation_map: True = the ground's heights (ground_map, Log/78) and no cost layers (the
+        RL environment since Log/79); False = the two cost layers of the policies trained until
+        Log/77.
         first_layer: what goes into the C++ "obstacle layer" slot. "step" (since Log/60) = the
         elevation map's step layer, its cost x v^2 (scenario.json obstacle_layer_speed_scaled);
         "obstacle" = the old obstacle layer of Log/22-59, cost without v (the stall tests)."""
         os.makedirs(out_dir, exist_ok=True)
+        features = scenario.get("elevation", [])          # curbs and low blocks cover the bumps
+        meta = {"obstacles": scenario["obstacles"], "roughness_zones": scenario["roughness"]}
+        if elevation_map:
+            heights, x_min, y_min = self.ground_map(scenario["roughness"], features)
+            elev_file = os.path.join(out_dir, "elevation.csv")
+            np.savetxt(elev_file, heights, fmt="%.5f", delimiter=",")
+            meta["elevation_file"] = elev_file.replace("\\", "/")
+            meta["elevation_grid"] = {"res": TER_RES, "x_min": x_min, "y_min": y_min}
+        else:
+            meta.update(self._write_layers(scenario, features, out_dir, first_layer))
+        if features:                                      # for the record; the C++ ignores it
+            meta["elevation"] = features
+        if ref_path_file:
+            meta["ref_path_file"] = ref_path_file
+        if "mppi_seed" in scenario:
+            meta["mppi_seed"] = int(scenario["mppi_seed"])
+        with open(os.path.join(out_dir, "scenario.json"), "w") as f:
+            json.dump(meta, f, indent=1)
+        return out_dir
+
+    def _write_layers(self, scenario, features, out_dir, first_layer):
+        """The two cost layers as CSV files; returns their scenario.json entries."""
         obs_file = os.path.join(out_dir, "obstacle_layer.csv")
         rough_file = os.path.join(out_dir, "roughness_layer.csv")
-        features = scenario.get("elevation", [])          # curbs and low blocks cover the bumps
         if first_layer == "step":
             first = self.step_layer(features, scenario["obstacles"])
         elif first_layer == "obstacle":
@@ -353,26 +409,39 @@ class ScenarioGenerator:
         np.savetxt(obs_file, first, fmt="%.4f", delimiter=",")
         np.savetxt(rough_file, self.roughness_layer(scenario["roughness"], features), fmt="%.4f",
                    delimiter=",")
-        meta = {"obstacles": scenario["obstacles"],
-                "roughness_zones": scenario["roughness"],
-                "grid": {"res": GRID_RES, "x_min": self.x_min, "y_min": self.y_min,
+        return {"grid": {"res": GRID_RES, "x_min": self.x_min, "y_min": self.y_min,
                          "rows": self.rows, "cols": self.cols},
                 "obstacle_layer_file": obs_file.replace("\\", "/"),
                 "roughness_layer_file": rough_file.replace("\\", "/"),
                 # The layer value of the reference situation, i.e. the scale the layer
                 # weights refer to (LAYER_REFERENCE below). The C++ ignores it.
                 "layer_reference": dict(LAYER_REFERENCE),
-                "first_layer": first_layer,                   # for the record
+                "first_layer": first_layer,                       # for the record
                 "obstacle_layer_speed_scaled": first_layer == "step"}
-        if features:                                      # for the record; the C++ ignores it
-            meta["elevation"] = features
-        if ref_path_file:
-            meta["ref_path_file"] = ref_path_file
-        if "mppi_seed" in scenario:
-            meta["mppi_seed"] = int(scenario["mppi_seed"])
-        with open(os.path.join(out_dir, "scenario.json"), "w") as f:
-            json.dump(meta, f, indent=1)
-        return out_dir
+
+
+def height_at(ground, x, y):
+    """Heights [m] at points x, y of an elevation map (ground = ground_map's return value):
+    between its corners, as the MPPI reads it (mppi_core.cu ground_height); beyond it, its edge."""
+    h, x_min, y_min = ground
+    u = np.clip((np.asarray(x, dtype=float) - x_min) / TER_RES, 0.0, h.shape[1] - 1.001)
+    w = np.clip((np.asarray(y, dtype=float) - y_min) / TER_RES, 0.0, h.shape[0] - 1.001)
+    c, r = u.astype(int), w.astype(int)
+    a, b = u - c, w - r
+    return ((1.0 - b) * ((1.0 - a) * h[r, c] + a * h[r, c + 1])
+            + b * ((1.0 - a) * h[r + 1, c] + a * h[r + 1, c + 1]))
+
+
+def bump_height(x, y, zones):
+    """The bumps' height [m] at points x, y: roughness.terrain_height on arrays (the windowed sum
+    of the zones' ripples)."""
+    x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
+    z = np.zeros(x.shape)
+    for (cx, cy, R, amp, wl) in zones:
+        d = np.hypot(x - cx, y - cy)
+        w = np.where(d < R, 0.5 * (1.0 + np.cos(np.pi * np.minimum(d, R) / R)), 0.0)
+        z += amp * w * 0.5 * (np.sin(2.0 * np.pi * x / wl) + np.sin(2.0 * np.pi * y / wl))
+    return z
 
 
 def kappa_field(x, y, zones, order=2):
@@ -430,7 +499,7 @@ def dilate(layer, cells=1):
 
 def fade_from_distance(dist):
     """Bump scale at a distance from the nearest feature: smoothstep from 0 on it to 1 at
-    FEATURE_FADE_M (ScenarioGenerator.roughness_fade, beamng_cars.ground_height_np)."""
+    FEATURE_FADE_M (ScenarioGenerator.roughness_fade, ground_height)."""
     t = np.clip(np.asarray(dist, dtype=float) / FEATURE_FADE_M, 0.0, 1.0)
     return t * t * (3.0 - 2.0 * t)
 
@@ -499,13 +568,13 @@ def seed_layout(gen, seed):
 
 def track_path(track):
     """A track argument as a file path: a path (absolute, or relative to the project), a name
-    in TRACK_DIR ("t2014"), or a layout seed (2014 -> TRACK_DIR/t2014.json: Log/50's run
-    recorded its track as the seed)."""
+    ("t2003": in TRACK_DIR or one of its folders train, test, demo), or a layout seed (2014 ->
+    TRACK_DIR/t2014.json: Log/50's run recorded its track as the seed)."""
     if isinstance(track, (int, np.integer)) or str(track).isdigit():
         return os.path.join(TRACK_DIR, f"t{int(track)}.json")
     path = track if os.path.isabs(track) else os.path.join(PROJ, track)
-    named = os.path.join(TRACK_DIR, f"{track}.json")
-    return named if not os.path.exists(path) and os.path.exists(named) else path
+    named = glob.glob(os.path.join(TRACK_DIR, "**", f"{track}.json"), recursive=True)
+    return min(named, key=len) if named and not os.path.exists(path) else path
 
 
 def load_track(track):

@@ -47,7 +47,8 @@ struct StateWeightsPacket {
     int32_t valid;
     int32_t n_weights;   // how many entries of w are meaningful
     double w[8];         // [obstacle/step layer, roughness layer, tracking: position (x and y),
-                         //  yaw, speed (Log/60; stage = terminal), unused x 3]
+                         //  yaw, speed (Log/60; stage = terminal), vibration on the elevation
+                         //  map (Log/78), obstacles' barrier (Log/79), unused]
 };
 
 // Python -> C++ (load a new scenario and restart the controller, server mode only)

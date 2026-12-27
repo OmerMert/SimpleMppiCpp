@@ -4,9 +4,10 @@ Reads rl_runs/<name>/episodes_beamng.csv (one row per episode) and the run's rl_
 and draws, per round (300 s of driving by all 8 cars):
   (a) the return of the laps that ended (as PPO gets it, before VecNormalize's scaling),
   (b) how the laps ended: finished, or failed (collision, stuck, off the track),
-  (c) the two layer weights and (d) the three tracking weights (Log/60) the policy picked
-      (geometric mean over its decisions), each per its centre, with the ends of the range;
-      runs before Log/60 have only the obstacle and roughness weights (in (c)),
+  (c) the obstacle and vibration weights and (d) the three tracking weights the policy picked
+      (geometric mean over its decisions), each per its centre, with the ends of the range.
+      Older runs: until Log/77 the weights of the two cost layers in (c), before Log/60 only
+      those,
   (e) the control rate (in real time a slower machine costs return, Log/44).
 The last round is left out: the training ended in it (or is still running).
 
@@ -25,8 +26,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-from rl_scenarios import LAYER_REFERENCE
-
 BLUE, ORANGE, GREY = "#257de0", "#f47230", "#8a8a8a"     # categorical slots 1, 2; reference lines
 INK, INK2 = "#191919", "#666666"
 FAIL = ("collision", "off_track", "stuck")
@@ -42,32 +41,24 @@ def load(run_dir):
 
 
 def weight_names(by):
-    """The weights the run's episodes logged: step, rough, position, yaw, speed (Log/60), or
-    obs, rough before."""
+    """The weights the run's episodes logged: rl_task.W_NAMES; step, rough, position, yaw,
+    speed in Log/60-77; obs, rough before."""
     first = next(iter(by.values()))[0]
     return [c[2:-5] for c in first if c.startswith("w_") and c.endswith("_mean")]
 
 
 def weight_info(run_dir, names):
     """Per weight: its centre and the ends of its action range per centre, from the run's
-    settings copy; the tracking weights' centre is config.json stage_cost_weight (Log/60)."""
-    cfg = json.load(open(os.path.join(run_dir, "rl_config.json"), encoding="utf-8"))
-    a = cfg["action"]
-    span = float(a["span_decades"])
-    if "base_w_obs" in a:                    # before Log/60: obstacle and roughness layer
-        centre = [float(a["base_w_obs"]) / LAYER_REFERENCE["obstacle"],
-                  float(a["base_w_rough"]) / LAYER_REFERENCE["roughness"]]
-        down = up = [span, span]
-    else:
-        here = os.path.dirname(os.path.abspath(__file__))
-        sw = json.load(open(os.path.join(here, "config.json")))["stage_cost_weight"]
-        centre = [float(a["base_w_step"]) / LAYER_REFERENCE["step"],
-                  float(a["base_w_rough"]) / LAYER_REFERENCE["roughness"],
-                  float(sw[0]), float(sw[2]), float(sw[3])]
-        dn, upd = float(a["tracking_decades_down"]), float(a["tracking_decades_up"])
-        down, up = [span, span, dn, dn, dn], [span, span, upd, upd, upd]
-    return {n: dict(centre=centre[j], lo=10.0 ** -down[j], hi=10.0 ** up[j])
-            for j, n in enumerate(names)}
+    settings copy (the first copies of Log/60-76 have no tracking centres: 20 / 40 / 5)."""
+    a = json.load(open(os.path.join(run_dir, "rl_config.json"), encoding="utf-8"))["action"]
+    tracking = {"position": 20.0, "yaw": 40.0, "speed": 5.0}
+    info = {}
+    for n in names:
+        down, up = ((a["tracking_decades_down"], a["tracking_decades_up"]) if n in tracking
+                    else (a["span_decades"], a["span_decades"]))
+        info[n] = dict(centre=float(a.get(f"base_w_{n}", tracking.get(n))),
+                       lo=10.0 ** -float(down), hi=10.0 ** float(up))
+    return info
 
 
 def per_round(by, rounds, names):
@@ -124,7 +115,7 @@ def plot(run_dir, out):
     axs[1].legend(frameon=False, fontsize=8, labelcolor=INK2, loc="center right")
 
     colours = [BLUE, ORANGE, "#2a9d8f"]
-    groups = ((axs[2], names[:2], "(c) layer weights per their centre (log scale)"),
+    groups = ((axs[2], names[:2], f"(c) {names[0]} and {names[1]} weight per their centre (log scale)"),
               (axs[3], names[2:], "(d) tracking weights per their centre (log scale)"))
     for ax, group, title in groups:
         style(ax, title)

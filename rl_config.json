@@ -13,8 +13,11 @@
         "off_track_m": 3.0
     },
     "action": {
-        "base_w_step": 1.0,
-        "base_w_rough": 1.0,
+        "base_w_obstacle": 200.0,
+        "base_w_vibration": 100.0,
+        "base_w_position": 5.0,
+        "base_w_yaw": 40.0,
+        "base_w_speed": 12.5,
         "span_decades": 1.0,
         "tracking_decades_down": 2.0,
         "tracking_decades_up": 1.0
@@ -33,6 +36,7 @@
     "observation": {
         "s_ahead_m": [0.0, 2.0, 4.0, 6.0, 8.0, 11.0, 14.0, 18.0],
         "lateral_m": [-2.0, -1.0, 0.0, 1.0, 2.0],
+        "height_scale": 0.2,
         "vib_scale": 0.5,
         "rate_ema": 0.3
     },
@@ -84,10 +88,13 @@
             "off_track_m": "The episode fails when the lateral error exceeds this [m]."
         },
         "action": {
-            "base_w_step": "Weight of the elevation map's step layer at action 0, per unit of the layer's reference value. The step layer (rl_scenarios.step_layer, Log/60) is in the TOK bump's vertical-acceleration units like the roughness layer, so both centres are 1 and both costs are weight x layer x v^2 in the controller. Replaced base_w_obs (100, the obstacle layer of Log/22-59).",
-            "base_w_rough": "Roughness-layer weight at action 0, per unit of the layer's reference value (the value inside the TOK paper's bump, A 0.25 m, wavelength 10 m); the centre used is base_w_rough / LAYER_REFERENCE['roughness'], 1 on today's layer (Log/55).",
-            "span_decades": "The two layer weights: weight = centre x 10^(span_decades x a), a in [-1, 1]. 1 gives 0.1..10 for both (Log/60).",
-            "tracking_decades_down": "The three tracking weights PPO sets since Log/60 (position = x and y, yaw, speed; the terminal cost takes the same values): their centre is config.json stage_cost_weight (20 / 40 / 5), so action 0 is the controller as configured. Action -1 divides by 10^tracking_decades_down: 2 lets the position weight reach 0.2, low enough for the curb route of Log/59 (the MPPI picks it below ~0.6, Log/60).",
+            "base_w_obstacle": "Weight of the obstacles' barrier (CBF) at action 0: the cost per step is weight x exp(-20 h) once the car's body is within h < 0.2 m of an obstacle of the list (config.json CBF_PARAMETERS, the same 200). It sets how much distance the car keeps, not whether it avoids: a collision costs 1e9 whatever the weight is. PPO sets it since Log/79; from Log/60 to Log/77 the barrier was fixed and PPO set the weights of two cost layers (steps, roughness), which the elevation map replaced.",
+            "base_w_vibration": "Weight of the vibration at action 0: the cost per step is weight x a_z^2, a_z = the vertical acceleration [m/s^2] the MPPI predicts for the car's four wheels on the elevation map (config.json VIBRATION_WEIGHT, the same 100, Log/78).",
+            "base_w_position": "The MPPI's tracking weights at action 0 (position = x and y, yaw, speed; the terminal cost takes the same values): the controller's own defaults, config.json stage_cost_weight. 5 / 40 / 12.5 since Log/78 (the user's choice): standing still costs more than going 1.5 m around a patch (78 against 11 per step; with 20 / 40 / 5 it was 31 against 45, so the car stopped).",
+            "base_w_yaw": "See base_w_position.",
+            "base_w_speed": "See base_w_position.",
+            "span_decades": "Obstacle and vibration weight = centre x 10^(span_decades x a), a in [-1, 1]. 1 gives 20..2000 and 10..1000.",
+            "tracking_decades_down": "The three tracking weights PPO sets since Log/60: action -1 divides them by 10^tracking_decades_down. 2 lets the position weight reach 0.05.",
             "tracking_decades_up": "Action +1 multiplies the tracking weights by 10^tracking_decades_up."
         },
         "reward": {
@@ -102,8 +109,9 @@
             "r_fail": "Penalty for a lap that is not finished: getting stuck, a collision or leaving the track. 300 since Log/77: with 100, getting stuck in front of a very rough patch scored better than driving past it and finishing."
         },
         "observation": {
-            "s_ahead_m": "Layer samples along the path ahead of the car [m] ...",
-            "lateral_m": "... at these lateral offsets [m]: 8 x 5 = 40 samples of each layer. Changing either changes the observation size, and trained models no longer fit.",
+            "s_ahead_m": "The places the policy looks at: these distances along the path ahead of the car [m] ...",
+            "lateral_m": "... at these lateral offsets [m]: 8 x 5 = 40 places. At each it gets from the elevation map how far it lies above or below the ground under the car (without the sign: Log/79) and whether an obstacle of the list stands there (within half the car's width). Nothing else is computed from the map (the user's choice, Log/79). Changing either list changes the observation size, and trained models no longer fit.",
+            "height_scale": "Height [m] / height_scale = the observation: a bump or a dip of 0.2 m reads 1.",
             "vib_scale": "Measured vibration RMS [m/s^2] / vib_scale = the observation.",
             "rate_ema": "With train.obs_hz: weight of the newest 0.5 s window in the control-rate average (Log/45)."
         },
@@ -113,7 +121,7 @@
             "slots": "Start spots [x0, y0] of the ovals on tech_ground; oval k covers x in [x0, x0+30], y in [y0-30, y0+30], >= 20 m from the next and clear of trees and rocks (Log/41)."
         },
         "ppo": "stable-baselines3 PPO (train_beamng.py). n_steps = decisions per environment and update (x 8 cars = 4096). gamma 0.99 and gae_lambda 0.95 look ~17 decisions (8 s) ahead. log_std_init -1 = exploration std 0.37 without gSDE (with gSDE: train.sde_log_std). normalize_reward: VecNormalize scales the reward only; observations stay raw. checkpoints: saved models per training (one every steps / checkpoints decisions).",
-        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = RL decisions of all cars together. track = the training tracks: a folder of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. Default data/beamng_rl/tracks/train: 200 tracks, layout seeds 100-199 of profile genis (Log/57) and 300-399 of profile yama (very rough patches on the road with smooth ground beside them, Log/77); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). seed = PPO's seed and the draw of the tracks per round. init_action = the policy's initial mean action and every episode's start weights, one number per weight (rl_task.W_NAMES: step, rough, position, yaw, speed): 0 = the centres, i.e. the layers at 1 / 1 and the tracking weights as in config.json (Log/60). Until Log/60 two numbers: [0, 0] = 100/1, [-0.8, -0.8] = 16/0.16 (the deliberately wrong start of Log/44-50). sde, sde_freq, sde_log_std: gSDE exploration (Log/45); obs_hz: the control-rate input (Log/45); Log/45 and Log/50 trained with both on and init_action [-0.8, -0.8]. In a run folder's copy this section holds the values the run used (eval_beamng.py reads the track, init_action and obs_hz from it). Until Log/56 these were command-line options.",
-        "eval": "eval_beamng.py's default. The test asks whether the policy drives the track properly: one car drives the test tracks with the policy (deterministic), BeamNG's window open, the reference path drawn in blue and the car's path in red, and after each lap a figure of the path driven with the speed, the weights, the vertical acceleration and the distance to obstacles (Log/56). track = the test tracks: default data/beamng_rl/tracks/test, 40 tracks the training never sees: layout seeds 2000-2019 of profile genis, the old evaluation set of Log/42-45 (Log/57), and 2100-2119 of profile yama (Log/77); runs whose copy has no eval.track (before Log/57) are tested on their training track. repeats = laps per track (one lap per round). For experiments --cars 8 drives the training's eight ovals at once (needed for --fixed constants); --headless turns the window off. In an evaluation folder's copy this section holds the values used."
+        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = RL decisions of all cars together. track = the training tracks: a folder of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. Default data/beamng_rl/tracks/train: 200 tracks, layout seeds 100-199 of profile genis (Log/57) and 300-399 of profile yama (very rough patches on the road with smooth ground beside them, Log/77); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). seed = PPO's seed and the draw of the tracks per round. init_action = the policy's initial mean action and every episode's start weights, one number per weight (rl_task.W_NAMES: obstacle, vibration, position, yaw, speed): 0 = the centres, action.base_w_*. sde, sde_freq, sde_log_std: gSDE exploration (Log/45); obs_hz: the control-rate input (Log/45). In a run folder's copy this section holds the values the run used (eval_beamng.py reads the track, init_action and obs_hz from it). Until Log/56 these were command-line options.",
+        "eval": "eval_beamng.py's default. The test asks whether the policy drives the track properly: one car drives the test tracks with the policy (deterministic), BeamNG's window open, the reference path drawn in blue and the car's path in red, and after each lap a figure of the path driven with the speed, the weights, the vertical acceleration and the distance to obstacles (Log/56). track = the test tracks: default data/beamng_rl/tracks/test, 40 tracks the training never sees: layout seeds 2000-2019 of profile genis, the old evaluation set of Log/42-45 (Log/57), and 2100-2119 of profile yama (Log/77). repeats = laps per track (one lap per round). For experiments --cars 8 drives the training's eight ovals at once (needed for --fixed constants); --headless turns the window off. In an evaluation folder's copy this section holds the values used."
     }
 }

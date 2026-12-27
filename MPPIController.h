@@ -4,6 +4,7 @@
 #pragma once
 
 #include "Eigen/Dense"
+#include "ground_model.h"
 #include <vector>
 #include <tuple>
 #include <random>
@@ -44,7 +45,8 @@ extern "C" void launch_mppi_gpu(
     float obs_res, float obs_x_min, float obs_y_min, float obstacle_costmap_weight,
     const float* h_roughness, int rough_rows, int rough_cols,
     float rough_res, float rough_x_min, float rough_y_min, float roughness_weight,
-    int obs_speed_scaled
+    int obs_speed_scaled,
+    const GroundModel* h_ground
 );
 
 class MPPIController {
@@ -92,6 +94,23 @@ public:
     // grid is kept so a later set_layer_weights() can switch it on.
     void set_roughness_map(const std::vector<float>& data, int rows, int cols,
                            float resolution, float x_min, float y_min, float weight);
+
+    // Elevation map (Log/78): heights [m] at the corners of a square grid, height[r * cols + c]
+    // at (x_min + c * res, y_min + r * res). Every rollout puts the car's four wheels on it and
+    // pays for the vibration it predicts and for ground the car cannot cross. An empty map =
+    // flat ground.
+    void set_elevation(const std::vector<float>& height, int rows, int cols,
+                       float resolution, float x_min, float y_min);
+
+    // The car on that ground: its wheels, underside, limits and accelerometer.
+    void set_car_on_ground(const CarOnGround& car) { ground.car = car; }
+
+    // Costs per step: vibration_weight * a_z^2, and impassable_cost beyond the car's limits.
+    void set_ground_costs(double vibration_weight, double impassable_cost);
+
+    // Weight of the obstacles' barrier (CBF), chosen at run time (RL, Log/79); config.json's
+    // cbf_weight until the first call. A collision costs 1e9 whatever the weight is.
+    void set_cbf_weight(double w) { cbf_weight = w > 0.0 ? (float)w : 0.0f; }
 
     // Cost-layer weights chosen at run time (RL). Only the soft layers change; the hard
     // collision check stays on whatever the weights are.
@@ -163,6 +182,10 @@ private:
     int   rough_rows = 0, rough_cols = 0;
     float rough_res = 1.0f, rough_x_min = 0.0f, rough_y_min = 0.0f;
     float roughness_weight = 0.0f;
+
+    // Elevation map and the car's shape on it (Log/78)
+    std::vector<float> elevation_data;
+    GroundModel ground;
 
     // Reference path
     MatrixXd ref_path; // N x 4 [x, y, yaw, v]

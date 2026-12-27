@@ -30,8 +30,9 @@ import shutil
 import importlib.util
 
 import beamngpy
-from beamngpy import BeamNGpy, Scenario, Vehicle, ProceduralCylinder, ProceduralCube
+from beamngpy import BeamNGpy, Scenario, Vehicle, ProceduralCube
 
+from beamng_frame import cylinder, middle_state, reported_node
 from roughness import load_roughness_zones, terrain_height
 from make_beamng_scenario import build as build_scenario, master_path, read_master
 
@@ -330,8 +331,9 @@ def main():
         # No Electrics sensor: only the built-in 'state' sensor (pos/vel/rotation) is ever
         # read, and attaching Electrics made sensors.poll() issue an extra request per loop
         # for data nobody uses, which is pure latency in the control loop.
-        # Spawned at identity; calibration happens below.
-        scenario.add_vehicle(vehicle, pos=(0.0, 0.0, 0.5),
+        # Spawned at identity, its middle on the world's origin; calibration happens below.
+        nx, ny = reported_node(0.0, 0.0, 0.0)
+        scenario.add_vehicle(vehicle, pos=(ny, -nx, 0.5),
                              rot_quat=(0.0, 0.0, 0.0, 1.0))
 
         # --- Physical obstacles, which must be added before scenario.make ---
@@ -344,9 +346,8 @@ def main():
             ox, oy = obs[0], obs[1]
             wx, wy = oy, -ox                      # MPPI -> BeamNG world
             if len(obs) == 3:                     # circle: [x, y, r]
-                scenario.add_procedural_mesh(ProceduralCylinder(
-                    pos=(wx, wy, OBS_HEIGHT / 2.0), radius=obs[2],
-                    height=OBS_HEIGHT, name=f"obstacle_{oi}"))
+                scenario.add_procedural_mesh(cylinder(wx, wy, obs[2], f"obstacle_{oi}",
+                                                      OBS_HEIGHT))
             elif len(obs) == 4:                   # rectangle: [x, y, w, h]
                 w, h = obs[2], obs[3]
                 scenario.add_procedural_mesh(ProceduralCube(
@@ -383,7 +384,7 @@ def main():
 
         vehicle.sensors.poll()
         s0 = vehicle.sensors["state"]
-        x0_world, y0_world, _ = s0["pos"]
+        x_spawn, y_spawn, _ = s0["pos"]
         qx, qy, qz, qw = s0["rotation"]
         yaw0_world = quat_to_yaw(qx, qy, qz, qw)
         YAW_OFFSET = -yaw0_world
@@ -394,6 +395,9 @@ def main():
         #   = -(-pi/2 + 0) = +pi/2 (i.e., +90 deg CCW)
         # BUT since we want to "map points going in +y to +x", we rotate -90 deg CCW.
         # This is consistent: a +y point rotated by -90 deg becomes +x.
+        # MPPI (0, 0) is where the car's middle stands, not the node BeamNG reports.
+        x0_world = x_spawn - math.cos(pos_rotation) * nx - math.sin(pos_rotation) * ny
+        y0_world = y_spawn + math.sin(pos_rotation) * nx - math.cos(pos_rotation) * ny
 
         print(f"[Bridge] Spawn calibration:")
         print(f"         world pos = ({x0_world:+.2f}, {y0_world:+.2f})")
@@ -401,26 +405,6 @@ def main():
         print(f"         vehicle forward offset = {math.degrees(VEHICLE_FORWARD_OFFSET):+.1f} deg")
         print(f"         yaw offset = {math.degrees(YAW_OFFSET):+.2f} deg")
         print(f"         pos rotation = {math.degrees(pos_rotation):+.2f} deg")
-
-        # Footprint check (Log/33): the MPPI centres its VEHICLE_FOOTPRINT box on the
-        # reported position (s0["pos"]). Where is the real body centre relative to it?
-        try:
-            bb = vehicle.get_bbox()
-            mid = lambda a, b: ((bb[a][0] + bb[b][0]) / 2, (bb[a][1] + bb[b][1]) / 2)
-            front = mid("front_bottom_left", "front_bottom_right")
-            rear = mid("rear_bottom_left", "rear_bottom_right")
-            left = mid("front_bottom_left", "rear_bottom_left")
-            right = mid("front_bottom_right", "rear_bottom_right")
-            length = math.hypot(front[0] - rear[0], front[1] - rear[1])
-            width = math.hypot(left[0] - right[0], left[1] - right[1])
-            cx, cy = (front[0] + rear[0]) / 2 - x0_world, (front[1] + rear[1]) / 2 - y0_world
-            ahead = (cx * (front[0] - rear[0]) + cy * (front[1] - rear[1])) / length
-            side = (cx * (left[0] - right[0]) + cy * (left[1] - right[1])) / width
-            print(f"[Bridge] Body bounding box {length:.2f} x {width:.2f} m; its centre is "
-                  f"{ahead:+.2f} m ahead and {side:+.2f} m toward the bbox 'left' side of the "
-                  f"reported position (the MPPI box is centred on that position)")
-        except Exception as e:                    # diagnostic only, never fatal
-            print(f"[Bridge] Body bounding box check skipped: {e}")
 
         def world_to_mppi(wx, wy, wyaw):
             dx = wx - x0_world
@@ -496,7 +480,7 @@ def main():
         # have changed its orientation, so the spawn quaternion is re-applied to reset the
         # heading too; reset=True also clears velocity and damage.
         print("[Bridge] Teleporting vehicle to (0,0) + original orientation...")
-        vehicle.teleport(pos=(x0_world, y0_world, 0.5),
+        vehicle.teleport(pos=(x_spawn, y_spawn, 0.5),
                          rot_quat=(qx, qy, qz, qw),
                          reset=True)
 
@@ -511,7 +495,7 @@ def main():
         px_c, py_c, _ = s_check["pos"]
         qx_c, qy_c, qz_c, qw_c = s_check["rotation"]
         yaw_c_world = quat_to_yaw(qx_c, qy_c, qz_c, qw_c)
-        mx_c, my_c, myaw_c = world_to_mppi(px_c, py_c, yaw_c_world)
+        mx_c, my_c, myaw_c, _ = middle_state(*world_to_mppi(px_c, py_c, yaw_c_world), 0.0, 0.0)
         print(f"[Bridge] Post-teleport check: MPPI=({mx_c:+.2f},{my_c:+.2f}) "
               f"yaw={math.degrees(myaw_c):+.1f}deg")
         if abs(mx_c) > 0.5 or abs(my_c) > 0.5 or abs(math.degrees(myaw_c)) > 5:
@@ -529,7 +513,7 @@ def main():
                 try:
                     import_roughness_terrain(
                         bng, vehicle, zones, TERRAIN_CFG, world_to_mppi,
-                        spawn_pos=(x0_world, y0_world, 0.5),
+                        spawn_pos=(x_spawn, y_spawn, 0.5),
                         spawn_quat=(qx, qy, qz, qw))
                 except Exception as e:
                     print(f"[Bridge] Terrain import failed ({e}) - continuing on flat ground.")
@@ -602,11 +586,13 @@ def main():
             # v=0 to the MPPI and blinded it, since its model ignores steering at v=0.
             vmx = math.cos(pos_rotation) * vx - math.sin(pos_rotation) * vy
             vmy = math.sin(pos_rotation) * vx + math.cos(pos_rotation) * vy
-            v = vmx * math.cos(myaw) + vmy * math.sin(myaw)
+            mx, my, myaw, v = middle_state(
+                mx, my, myaw, vmx * math.cos(myaw) + vmy * math.sin(myaw),
+                vmy * math.cos(myaw) - vmx * math.sin(myaw))
             if abs(v) < 0.1:
                 v = 0.0
 
-            trajectory_world.append((px_w, py_w))
+            trajectory_world.append(mppi_to_world_point(mx, my)[:2])
 
             # Has the end of the path been reached? Count as "done" if within 5m.
             # The oval is CLOSED (start == end), so we must first confirm the car actually

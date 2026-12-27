@@ -106,6 +106,8 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
     float inv_sigma_accel = 1.0f / (float)Sigma(1,1);
     t_flat += ms_since(t_phase); t_phase = Clock::now();
 
+    ground.height = elevation_data.empty() ? nullptr : elevation_data.data();
+
     // Run GPU Kernel
     launch_mppi_gpu(
         h_initial_state,
@@ -131,7 +133,8 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
         obs_rows, obs_cols, obs_res, obs_x_min, obs_y_min, obstacle_costmap_weight,
         roughness_data.empty() ? nullptr : roughness_data.data(),
         rough_rows, rough_cols, rough_res, rough_x_min, rough_y_min, roughness_weight,
-        obstacle_costmap_speed_scaled ? 1 : 0
+        obstacle_costmap_speed_scaled ? 1 : 0,
+        &ground
     );
 
     t_gpu += ms_since(t_phase); t_phase = Clock::now();
@@ -332,6 +335,22 @@ void MPPIController::set_roughness_map(const std::vector<float>& data, int rows,
     rough_x_min      = x_min;
     rough_y_min      = y_min;
     roughness_weight = weight > 0.0f ? weight : 0.0f;
+}
+
+void MPPIController::set_elevation(const std::vector<float>& height, int rows, int cols,
+                                   float resolution, float x_min, float y_min) {
+    const bool ok = rows > 1 && cols > 1 && (int)height.size() == rows * cols;
+    elevation_data = ok ? height : std::vector<float>();
+    ground.rows  = ok ? rows : 0;
+    ground.cols  = ok ? cols : 0;
+    ground.res   = resolution;
+    ground.x_min = x_min;
+    ground.y_min = y_min;
+}
+
+void MPPIController::set_ground_costs(double vibration_weight, double impassable_cost) {
+    ground.w_vibration = vibration_weight > 0.0 ? (float)vibration_weight : 0.0f;
+    ground.impassable_cost = impassable_cost > 0.0 ? (float)impassable_cost : 0.0f;
 }
 
 void MPPIController::set_layer_weights(float obstacle_weight, float rough_weight) {
