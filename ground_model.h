@@ -41,6 +41,7 @@ struct GroundModel {
     CarOnGround car;
 
     float w_vibration = 0.0f;       // cost per step: w_vibration * a_z^2
+    float w_slope = 0.0f;           // cost per step: w_slope * (pitch^2 + roll^2), in m per m
     float impassable_cost = 0.0f;   // cost per step on ground the car cannot cross
 };
 

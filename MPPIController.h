@@ -80,16 +80,17 @@ public:
 
     // Elevation map (Log/78): heights [m] at the corners of a square grid, height[r * cols + c]
     // at (x_min + c * res, y_min + r * res). Every rollout puts the car's four wheels on it and
-    // pays for the vibration it predicts and for ground the car cannot cross. An empty map =
-    // flat ground.
+    // pays for the vibration it predicts, for the slope it stands on and for ground the car
+    // cannot cross. An empty map = flat ground.
     void set_elevation(const std::vector<float>& height, int rows, int cols,
                        float resolution, float x_min, float y_min);
 
     // The car on that ground: its wheels, underside, limits and accelerometer.
     void set_car_on_ground(const CarOnGround& car) { ground.car = car; }
 
-    // Costs per step: vibration_weight * a_z^2, and impassable_cost beyond the car's limits.
-    void set_ground_costs(double vibration_weight, double impassable_cost);
+    // Costs per step: vibration_weight * a_z^2, slope_weight * (pitch^2 + roll^2) (Log/92), and
+    // impassable_cost beyond the car's limits.
+    void set_ground_costs(double vibration_weight, double slope_weight, double impassable_cost);
 
     // Weight of the obstacles' barrier (CBF), chosen at run time (RL, Log/79); config.json's
     // cbf_weight until the first call. A collision costs 1e9 whatever the weight is.

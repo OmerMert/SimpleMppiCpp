@@ -2,31 +2,37 @@
 beamng_rl_env.py - the RL weight task in BeamNG, in real time (Log/42).
 
 The RL task (rl_task.py) with BeamNG's etk800 as the car: every 0.5 s of simulated time
-the agent sets the five weights of our MPPI's cost, and the MPPI drives with them.
+the agent sets the six weights of our MPPI's cost, and the MPPI drives with them.
 
   * 8 cars in one BeamNG = 8 parallel environments (a stable-baselines3 VecEnv). Each car
     runs the bridge's realtime loop in its own thread (CarWorker: read state, solve, send
     control; Log/40). At every 0.5 s tick the main thread hands out the new weights and
     collects rewards and observations. Nothing steps the simulation. The BeamNG side
     (cars, their MPPIs, obstacles, heightmap) is in beamng_cars.py.
-  * Tracks: a track file or a folder of them (rl_scenarios.load_tracks). One track goes on
+  * Tracks: track files or folders of them (rl_scenarios.load_tracks). One track goes on
     all 8 ovals. With a folder (tracks/train, Log/57) every round gives each oval a
     different track, drawn at random from the set, so PPO meets many tracks; the test then
     uses tracks it never saw (tracks/test). A car whose episode ends is put back on its
     start and goes again. Every round_s simulated seconds the scenario is loaded again
     (~45 s); episodes cut by that count as truncated, so PPO bootstraps them.
+    A track can also be a route on a level of BeamNG, driven as it is (Log/82): then
+    every car starts at its own route's start, and the level stays loaded. BeamNG holds one
+    level at a time: with tracks of several levels (our own are on tech_ground) the rounds
+    take the levels in turn (Log/91).
   * Reward: rl_task's terms. The roughness penalty uses the vertical acceleration BeamNG
-    measures (GForces gz2 minus gravity).
-  * The ground is one elevation map (rl_scenarios.ground_map, Log/78), the same heights as
+    measures along the car's upward axis (GForces gz2) without gravity's part, which on a slope
+    is not all of it; the slope penalty (Log/92) the tilt of that axis.
+  * The ground is one elevation map (rl_scenarios.track_scene, Log/78), the same heights as
     BeamNG's terrain: the MPPI puts its rollouts on it, the policy reads it. The obstacles are
     a separate list: the MPPI's barrier (CBF) and the policy take them from there.
-  * Observation (OBS_DIM numbers, Log/79): speed, lateral and heading error, the current weights
-    (as actions), the map's heights at the 40 places ahead (rl_task.S_AHEAD x LATERAL): how far
-    above or below the ground under the car, whether an obstacle of the list stands at those
-    places, the measured vibration (RMS of that acceleration over the last 0.5 s) and,
-    with obs_hz, the car's control rate (Log/45).
-  * Action: rl_task.N_W = 5 numbers in [-1, 1]: the weights of the obstacles' barrier, the
-    vibration, and the tracking of position, heading and speed (rl_task.to_weights).
+  * Observation (OBS_DIM numbers, Log/79, Log/92): speed, lateral and heading error, the current
+    weights (as actions), the ground at the 40 places ahead (rl_task.S_AHEAD x LATERAL) from the
+    map: its general slope as two numbers and how far each place lies above or below it
+    (ground_ahead), whether an obstacle of the list stands at those places, the measured
+    vibration (RMS of that acceleration over the last 0.5 s) and, with obs_hz, the car's control
+    rate (Log/45).
+  * Action: rl_task.N_W = 6 numbers in [-1, 1]: the weights of the obstacles' barrier, the
+    vibration, the slope, and the tracking of position, heading and speed (rl_task.to_weights).
   * Time: simulated seconds throughout (BeamNG's Timer, sampled by the main thread). The
     simulation is paused only while PPO updates its network (pause() / resume()).
 """
@@ -37,17 +43,19 @@ import time
 from collections import deque
 
 import numpy as np
+from scipy.spatial.distance import cdist
 from beamngpy import BeamNGpy
-from beamngpy.sensors import GForces, Timer
+from beamngpy.sensors import Damage, GForces, Timer
 from gymnasium import spaces
 from stable_baselines3.common.vec_env import VecEnv
 
 import rl_task as E
 from beamng_cars import (BNG_HOME, BNG_USER, FPS, N_CARS, SLOTS, WATCH, Car, Mppi, append_row,
-                         build_heightmap_slots, ground_z, load_layout_scenario,
-                         read_fps_settings, restore_fps_settings, set_nominal_frame,
-                         set_realtime, setup_ground, start_pos)
-from rl_scenarios import ScenarioGenerator, height_at, load_tracks
+                         check_ground, import_ground, load_scene, read_fps_settings,
+                         restore_fps_settings, set_realtime, to_start)
+from beamng_pedal import send_controls
+from rl_scenarios import (BODY_L, BODY_W, OVAL, V_REF, clearance, height_at, highest_near_start,
+                          load_tracks, track_scene, write_scenario)
 from rl_settings import RL
 
 # The settings come from rl_config.json (rl_settings.py; its _comments explain each one).
@@ -57,29 +65,52 @@ GRACE_S = float(RL["timing"]["grace_s"])          # no roughness penalty right a
 ROUND_S = float(RL["train"]["round_s"])           # simulated seconds with the same 8 layouts
 VIB_SCALE = float(RL["observation"]["vib_scale"])     # m/s^2 -> observation units
 HEIGHT_SCALE = float(RL["observation"]["height_scale"])   # m -> observation units
+SLOPE_SCALE = float(RL["observation"]["slope_scale"])     # m per m -> observation units
 BASE_W = E.W_CENTER                               # the weights at action 0 (rl_task)
-OBS_DIM = 3 + E.N_W + 2 * len(E.S_AHEAD) * len(E.LATERAL) + 1
+OBS_DIM = 3 + E.N_W + 2 + 2 * len(E.S_AHEAD) * len(E.LATERAL) + 1
 RATE_EMA = float(RL["observation"]["rate_ema"])   # obs_hz: weight of the newest 0.5 s window
-PATH, S_PATH, NORMALS, N_PATH = E.PATH, E.S_PATH, E.NORMALS, E.N_PATH
-V_REF = float(np.median(PATH[:, 3]))
+# Two cars this far from each other's path cannot touch: each strays at most OFF_TRACK, and half
+# of its body reaches further [m]
+ROUTES_APART = 2.0 * E.OFF_TRACK + math.hypot(BODY_L, BODY_W)
+OWN_LEVEL = "tech_ground"                         # where our own tracks are built
 FAIL = ("collision", "off_track", "stuck")
-# (t, mx, my, myaw, v, gz2, clear, e_lat, prog, idx, solve_ms) at the start
-START = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, float("inf"), 0.0, 0.0, 0, 0.0)
-EP_KEYS = ("round", "car", "track", "outcome", "return", "progress", "time",
-           "rough_meas", "near_pen", "dev_pen", "smooth_pen", "e_max", "min_clear",
-           "vib_max", *(f"w_{n}_mean" for n in E.W_NAMES), "decisions", "hz", "err")
 to_weights, to_action = E.to_weights, E.to_action  # action <-> the N_W weights (rl_task)
 
 
-def places_ahead(idx, x, y):
+def at_start(path):
+    """A control loop's record (CarWorker._loop) for the car at rest on the path's start:
+    (t, x, y, yaw, v, a_z, clearance, lateral error, progress, path index, solve_ms, slope)."""
+    return (0.0, 0.0, 0.0, float(path.rows[0, 2]), 0.0, 0.0, float("inf"), 0.0, 0.0, 0, 0.0, 0.0)
+
+
+def slope_of(up_z):
+    """How steep the car stands [m per m], from the vertical part of its upward axis: the tangent
+    of the axis' tilt, i.e. sqrt(pitch^2 + roll^2) as the MPPI's slope cost has them. A car on its
+    side or its roof counts as 60 degrees."""
+    return math.tan(math.acos(min(1.0, max(0.5, up_z))))
+
+
+def places_ahead(path, idx, x, y):
     """The places where the policy looks from a car at x, y (idx = its nearest path point):
     rl_task.S_AHEAD metres ahead along the path x LATERAL metres to its left. Exact, between the
     path points: rounding to them (0.13 m apart) moved a steep bump's height by over 10 cm."""
-    along = (x - PATH[idx, 0]) * NORMALS[idx, 1] - (y - PATH[idx, 1]) * NORMALS[idx, 0]
-    s = np.minimum(S_PATH[idx] + along + E.S_AHEAD, S_PATH[-1])
-    cx, cy, nx, ny = (np.interp(s, S_PATH, c)[:, None]
-                      for c in (PATH[:, 0], PATH[:, 1], NORMALS[:, 0], NORMALS[:, 1]))
+    p, n = path.rows, path.normals
+    along = (x - p[idx, 0]) * n[idx, 1] - (y - p[idx, 1]) * n[idx, 0]
+    s = np.minimum(path.s[idx] + along + E.S_AHEAD, path.s[-1])
+    cx, cy, nx, ny = (np.interp(s, path.s, c)[:, None] for c in (p[:, 0], p[:, 1], n[:, 0], n[:, 1]))
     return (cx + E.LATERAL * nx).ravel(), (cy + E.LATERAL * ny).ravel()
+
+
+def ground_ahead(ground, px, py, x, y, yaw):
+    """The ground at the places ahead (px, py) for a car at x, y, yaw: its general slope, i.e. that
+    of the plane through the places (uphill ahead, uphill to the left) [m per m], and how far each
+    place lies above or below that plane [m]. On the slopes of Johnson Valley the heights alone
+    were mostly the slope's, up to 20 times those of our own bumps (Log/91)."""
+    c, s = math.cos(yaw), math.sin(yaw)
+    at = np.column_stack([np.ones(len(px)), (px - x) * c + (py - y) * s, (py - y) * c - (px - x) * s])
+    h = height_at(ground, px, py) - height_at(ground, x, y)
+    plane = np.linalg.lstsq(at, h, rcond=None)[0]
+    return plane[1:], h - at @ plane
 
 
 def obstacle_marks(circles, px, py):
@@ -87,7 +118,7 @@ def obstacle_marks(circles, px, py):
     within half the car's width of an obstacle, else 0. Places 2-4 m apart miss an obstacle
     marked only where it stands in 20 % of the moments, with that width in 1 % (Log/79)."""
     d = np.hypot(px[:, None] - circles[None, :, 0], py[:, None] - circles[None, :, 1])
-    return (d - circles[None, :, 2] <= 0.5 * E.VW).any(axis=1).astype(float)
+    return (d - circles[None, :, 2] <= 0.5 * BODY_W).any(axis=1).astype(float)
 
 
 class SimClock:
@@ -127,14 +158,15 @@ class CarWorker(threading.Thread):
     def __init__(self, k, mppi, clock):
         super().__init__(daemon=True)
         self.k, self.mppi, self.clock = k, mppi, clock
-        self.car, self.lay_dir, self.track = None, None, ""
-        self.circles, self.zones = np.zeros((0, 3)), []
-        self.ground = None            # the track's elevation map (rl_scenarios.ground_map)
-        self.g_ref = -9.805
+        self.car, self.lay_dir, self.track, self.level = None, None, "", ""
+        self.path, self.ground = OVAL, None     # the track's (rl_scenarios.track_scene)
+        self.circles = np.zeros((0, 3))
+        self.g_ref = -9.805                     # gz2 of the car at rest on flat ground
+        self.damage = float("nan")              # BeamNG's damage value at the end of the lap
         self.weights = BASE_W
         self.mode, self.outcome, self.err = "idle", None, None
         self.lock = threading.Lock()
-        self.buf, self.last, self.new_episode = [], START, False
+        self.buf, self.last, self.new_episode = [], at_start(OVAL), False
         self.go, self.parked = threading.Event(), threading.Event()
         self.quit, self.seq, self.loops = False, 0, 0
         self.trace = None     # eval_beamng.py: a list, every control loop of the episode
@@ -161,7 +193,7 @@ class CarWorker(threading.Thread):
 
     def _start(self):
         self.mppi.load(self.lay_dir)                  # this layout, MPPI state reset
-        self.car.steer, self.car.integ = 0.0, 0.0
+        self.car.reset_controls()
         self.car.veh.control(throttle=0.0, brake=0.0, steering=0.0, parkingbrake=0.0)
         t_end = self.clock.now() + SETTLE_S
         while self.clock.now() < t_end:
@@ -171,31 +203,33 @@ class CarWorker(threading.Thread):
         self.idx, self.prog, self.hist, self.loops = 0, 0.0, deque(), 0
         self.t0 = self.clock.now()
         with self.lock:
-            self.buf, self.last, self.new_episode = [], START, True
+            self.buf, self.last, self.new_episode = [], at_start(self.path), True
             self.mode = "drive"
 
     def _loop(self):
-        car = self.car
+        car, path = self.car, self.path
         car.veh.sensors.poll("state", "gforces")
         t = self.clock.now() - self.t0
         s = car.mppi_state()
-        gz2 = float(car.veh.sensors["gforces"]["gz2"])
+        # the acceleration along the car's upward axis; gravity's part shrinks as the car tilts
+        up_z = float(car.veh.sensors["state"]["up"][2])
+        a_z = float(car.veh.sensors["gforces"]["gz2"]) - self.g_ref * up_z
         self.seq += 1
         wts = self.weights                            # the weights this solve uses
         r = self.mppi.solve(float(self.seq), s, wts)
-        car.veh.control(**car.command(r[1], r[2], s[3]))
+        send_controls(car.veh, **car.command(r[1], r[2], s[3], t))
         mx, my, myaw, v = s
-        seg = PATH[self.idx:min(N_PATH, self.idx + E.SEARCH_FWD), :2]
+        seg = path.rows[self.idx:self.idx + E.SEARCH_FWD, :2]
         new = self.idx + int(np.argmin((seg[:, 0] - mx) ** 2 + (seg[:, 1] - my) ** 2))
-        self.prog += S_PATH[new] - S_PATH[self.idx]
+        self.prog += path.s[new] - path.s[self.idx]
         self.idx = new
-        p = PATH[new]
-        e_lat = (mx - p[0]) * NORMALS[new, 0] + (my - p[1]) * NORMALS[new, 1]
-        clear = E.clearance(mx, my, myaw, self.circles)
-        rec = (t, mx, my, myaw, v, gz2, clear, e_lat, self.prog, new, r[3])
+        p, n = path.rows[new], path.normals[new]
+        e_lat = (mx - p[0]) * n[0] + (my - p[1]) * n[1]
+        clear = float(clearance(mx, my, myaw, self.circles))
+        rec = (t, mx, my, myaw, v, a_z, clear, e_lat, self.prog, new, r[3], slope_of(up_z))
         self.loops += 1
         if self.trace is not None:
-            self.trace.append(rec + tuple(wts))
+            self.trace.append(rec + tuple(wts) + (r[1], r[2]))
         self.hist.append((t, self.prog))
         while t - self.hist[0][0] > E.STUCK_S:
             self.hist.popleft()
@@ -207,17 +241,19 @@ class CarWorker(threading.Thread):
         elif (t > E.STUCK_AFTER_S and t - self.hist[0][0] > E.STUCK_S - 0.1
               and self.prog - self.hist[0][1] < E.STUCK_PROGRESS):
             outcome = "stuck"
-        elif new >= N_PATH - 4:
+        elif new >= path.n - 4:
             outcome = "finished"
         elif t > E.EP_TIMEOUT_S:
             outcome = "timeout"
+        if outcome:
+            car.veh.control(throttle=0.0, brake=0.5, steering=0.0, parkingbrake=1.0)
+            car.veh.sensors.poll("damage")
+            self.damage = float(car.veh.sensors["damage"]["damage"])
         with self.lock:
             self.buf.append(rec)
             self.last = rec
             if outcome:
                 self.mode, self.outcome = "done", outcome
-        if outcome:
-            car.veh.control(throttle=0.0, brake=0.5, steering=0.0, parkingbrake=1.0)
 
 
 class BeamNGVecEnv(VecEnv):
@@ -232,20 +268,20 @@ class BeamNGVecEnv(VecEnv):
         super().__init__(N_CARS, spaces.Box(-np.inf, np.inf, (self.obs_dim,), np.float32),
                          spaces.Box(-1.0, 1.0, (E.N_W,), np.float32))
         self.run_dir = run_dir
-        os.makedirs(os.path.join(run_dir, "layouts"), exist_ok=True)
-        # Makes the elevation maps; the generator's random draw is not used here (Log/52).
-        self.gen = ScenarioGenerator(PATH)
         # track: a track file or a folder of track files (path, name or layout seed;
         # rl_scenarios.load_tracks), a loaded track, or a list of loaded tracks. One track:
         # every round puts it on all 8 ovals. Several: every round draws 8 of them, one per
-        # oval, with this seed (_draw_tracks).
+        # car, with this seed (_draw_tracks).
         if isinstance(track, dict):
-            self.tracks = [track]
+            tracks = [track]
         elif isinstance(track, (list, tuple)):
-            self.tracks = list(track)
+            tracks = list(track)
         else:
-            self.tracks = load_tracks(track)
-        self.rng = np.random.default_rng(seed)
+            tracks = load_tracks(track)
+        self.sets = {}                                 # level -> its tracks
+        for t in tracks:
+            self.sets.setdefault(t.get("level", OWN_LEVEL), []).append(t)
+        self.track_seed = seed
         self.round_s = round_s
         # The weights every episode starts with: the first observation shows them and the
         # first decision's smoothness penalty is measured from them. 0 = BASE_W. A training
@@ -279,11 +315,12 @@ class BeamNGVecEnv(VecEnv):
         self.workers = [CarWorker(k, m, self.clock) for k, m in enumerate(self.mppis)]
         for w in self.workers:
             w.start()
-        self.cars, self.hmap, self.round, self.started, self.paused = None, None, 0, False, True
+        self.cars, self.round, self.started, self.paused = None, 0, False, True
+        self.world, self.z0 = None, 0.0                # what BeamNG has loaded (_load_world)
         self.round_t0 = self.t_tick = 0.0
         self.actions = np.zeros((N_CARS, 2))
         self.prev_a = np.zeros((N_CARS, E.N_W))
-        self.prev_rec = [START] * N_CARS
+        self.prev_rec = [at_start(OVAL)] * N_CARS
         self.vib = np.zeros(N_CARS)
         self.rate = np.full(N_CARS, 25.0)              # control loops per sim second, smoothed
         self.ep = [self._new_ep() for _ in range(N_CARS)]
@@ -344,12 +381,25 @@ class BeamNGVecEnv(VecEnv):
 
     # ------------------------------------------------------------ rounds and restarts
     def _draw_tracks(self):
-        """The 8 ovals' tracks for a new round: the one track everywhere, or 8 different ones
-        drawn from the set (repeats only if it holds fewer than 8)."""
-        if len(self.tracks) == 1:
-            return self.tracks * N_CARS
-        idx = self.rng.choice(len(self.tracks), N_CARS, replace=len(self.tracks) < N_CARS)
-        return [self.tracks[i] for i in idx]
+        """The 8 cars' tracks for a new round, all of one level: the rounds take the levels in turn.
+        Our own: the one track everywhere, or 8 different ones drawn from the set (repeats only if
+        it holds fewer than 8). Routes: 8 different ones where no car can meet another."""
+        level = list(self.sets)[(self.round - 1) % len(self.sets)]
+        tracks = self.sets[level]
+        # by the round's number: a run that goes on after a stop draws what it would have drawn
+        rng = np.random.default_rng([self.track_seed, self.round])
+        if level != OWN_LEVEL:
+            drawn = []
+            for i in rng.permutation(len(tracks)):
+                if all(cdist(tracks[i]["path"], t["path"]).min() > ROUTES_APART for t in drawn):
+                    drawn.append(tracks[i])
+                if len(drawn) == N_CARS:
+                    return drawn
+            raise ValueError(f"{level}: no {N_CARS} routes that lie {ROUTES_APART:.0f} m apart")
+        if len(tracks) == 1:
+            return tracks * N_CARS
+        idx = rng.choice(len(tracks), N_CARS, replace=len(tracks) < N_CARS)
+        return [tracks[i] for i in idx]
 
     def _new_round(self, tracks=None):
         """Loads the scenario: tracks = the 8 cars' tracks (loaded track dicts; the
@@ -357,7 +407,8 @@ class BeamNGVecEnv(VecEnv):
         if self.cars is not None:                      # how the round that ends went
             sim = self.clock.now() - self.round_t0
             wall = self.paused_wall_excluded()
-            append_row(self.rounds_csv, dict(round=self.round, load_s=round(self.load_s, 1),
+            append_row(self.rounds_csv, dict(round=self.round, level=self.workers[0].level,
+                                               load_s=round(self.load_s, 1),
                                                sim_s=round(sim, 1), wall_s=round(wall, 1),
                                                sim_per_wall=round(sim / max(wall, 1e-6), 4)))
         t_load = time.perf_counter()
@@ -365,32 +416,21 @@ class BeamNGVecEnv(VecEnv):
         self.paused = True
         self.round += 1
         WATCH.beat(f"round {self.round}")
-        lay = []
-        for k, trk in enumerate(tracks or self._draw_tracks()):
-            scn = {"obstacles": trk["obstacles"], "roughness": trk["roughness"],
-                   "mppi_seed": int(trk["mppi_seed"])}
-            d = self.gen.write(scn, os.path.join(self.run_dir, "layouts",
-                                                 f"r{self.round:04d}_c{k}"))
-            lay.append((trk["name"], scn, d))
-        circles = [np.array(s["obstacles"], dtype=float).reshape(-1, 3) for _, s, _ in lay]
-        zones = [[tuple(z) for z in s["roughness"]] for _, s, _ in lay]
-        cars = [Car(k, *SLOTS[k]) for k in range(N_CARS)]
-        for c in cars:
-            c.veh.sensors.attach("gforces", GForces())
-        load_layout_scenario(self.bng, f"rl_r{self.round}", cars, circles)
-        cars[0].veh.sensors.attach("timer", Timer())
-        self.hmap = build_heightmap_slots(zones)
-        setup_ground(self.bng, cars, self.hmap)      # import, every car on its start
-        for c in cars:
-            set_nominal_frame(c)
-        self.cars = cars
-        for k, w in enumerate(self.workers):
-            c = cars[k]
-            c.veh.sensors.poll("gforces")
-            g = float(c.veh.sensors["gforces"]["gz2"])
-            w.car, w.track, w.lay_dir = c, lay[k][0], lay[k][2]
-            w.circles, w.zones = circles[k], zones[k]
-            w.ground = self.gen.ground_map(zones[k])
+        tracks = list(tracks or self._draw_tracks())
+        scenes = [track_scene(t) for t in tracks]      # every car's (path, elevation map)
+        self._load_world(tracks, scenes)
+        for k, (w, trk, (path, ground)) in enumerate(zip(self.workers, tracks, scenes)):
+            c = w.car = self.cars[k]
+            w.track, w.level = trk["name"], trk.get("level", OWN_LEVEL)
+            w.path, w.ground = path, ground._replace(z0=ground.z0 + self.z0)
+            w.circles = np.array(trk["obstacles"], dtype=float).reshape(-1, 3)
+            w.lay_dir = write_scenario(os.path.join(self.run_dir, "layouts",
+                                                    f"r{self.round:04d}_c{k}"),
+                                       path, ground, trk["obstacles"], trk["mppi_seed"])
+            if "level" in trk:
+                check_ground(self.bng, c, path, w.ground)
+            c.veh.sensors.poll("state", "gforces")
+            g = float(c.veh.sensors["gforces"]["gz2"]) / float(c.veh.sensors["state"]["up"][2])
             w.g_ref = g if abs(g + 9.805) < 0.3 else -9.805
             self._arm(k)
         set_realtime(self.bng, FPS)                # 50 fps, own clock, resumed
@@ -403,45 +443,77 @@ class BeamNGVecEnv(VecEnv):
             w.go.set()
         self.paused = False
 
+    def _load_world(self, tracks, scenes):
+        """What the tracks need in BeamNG, and every car on its start: our own tracks' obstacles and
+        ground on the ovals of tech_ground, or the level the routes are on, as it is. Nothing is
+        loaded again while the rounds stay on the same level or the same tracks."""
+        level = tracks[0].get("level")
+        if any(t.get("level") != level for t in tracks):
+            raise ValueError("the tracks of a round must all be on the same level")
+        if level and len({tuple(t["path"][0]) for t in tracks}) < len(tracks):
+            raise ValueError(f"on {level} every car needs a route of its own")
+        starts = [(*(t["path"][0] if level else SLOTS[k]), highest_near_start(ground), path.rows[0, 2])
+                  for k, (t, (path, ground)) in enumerate(zip(tracks, scenes))]
+        world = level or [(t["obstacles"], t["roughness"]) for t in tracks]
+        if world != self.world:
+            cars = [Car(k, *s) for k, s in enumerate(starts)]
+            for c in cars:
+                c.veh.sensors.attach("gforces", GForces())
+                c.veh.sensors.attach("damage", Damage())
+            if level:                                  # the first time its shaders are compiled
+                WATCH.beat(f"loading {level}", extra=360)
+                load_scene(self.bng, f"rl_r{self.round}", level, cars)
+                self.z0 = 0.0
+            else:
+                load_scene(self.bng, f"rl_r{self.round}", OWN_LEVEL, cars,
+                           [t["obstacles"] for t in tracks])
+                self.z0 = import_ground(self.bng, [t["roughness"] for t in tracks])
+            cars[0].veh.sensors.attach("timer", Timer())
+            self.cars, self.world = cars, world
+            WATCH.beat(f"round {self.round}")
+        for c, (x0, y0, z, yaw0) in zip(self.cars, starts):
+            c.set_start(x0, y0, z + self.z0, yaw0)
+        to_start(self.bng, self.cars)
+
     def _arm(self, k):
-        """Car k starts a new episode on its oval (its thread resets the MPPI and settles)."""
+        """Car k starts a new episode on its track (its thread resets the MPPI and settles)."""
         w = self.workers[k]
         with w.lock:
-            w.weights, w.mode, w.outcome, w.buf, w.last = self.w_start, "start", None, [], START
-        w.err = None
+            w.weights, w.mode, w.outcome, w.buf = self.w_start, "start", None, []
+            w.last = self.prev_rec[k] = at_start(w.path)
+        w.err, w.damage = None, float("nan")
         if w.trace is not None:
             w.trace = []
         self.prev_a[k] = self.start_action
-        self.prev_rec[k] = START
         self.vib[k] = 0.0
         self.ep[k] = self._new_ep()
 
     def _restart(self, k):
-        x0, y0 = SLOTS[k]
-        self.workers[k].car.veh.teleport(pos=start_pos(x0, y0, ground_z(self.hmap, x0, y0) + 0.5),
-                                         rot_quat=(0.0, 0.0, 0.0, 1.0), reset=True)
+        self.cars[k].veh.teleport(**self.cars[k].start, reset=True)
         self._arm(k)
 
     # ------------------------------------------------------------ reward and observation
     @staticmethod
     def _new_ep():
-        return dict(ret=0.0, rough_meas=0.0, near=0.0, dev=0.0, smooth=0.0, e_max=0.0,
+        return dict(ret=0.0, rough_meas=0.0, slope=0.0, near=0.0, dev=0.0, smooth=0.0, e_max=0.0,
                     min_clear=float("inf"), vib_max=0.0, w=[], n=0, progress=0.0, time=0.0)
 
     def _window(self, k, recs, new_episode):
         """The env reward over this 0.5 s window, from the car's own control loops."""
-        w, ep = self.workers[k], self.ep[k]
-        prev = START if new_episode else self.prev_rec[k]
+        ep = self.ep[k]
+        prev = at_start(OVAL) if new_episode else self.prev_rec[k]
         total, a2 = 0.0, []
         for rec in recs:
-            t, _, _, _, _, gz2, clear, e_lat, prog, _, _ = rec
+            t, _, _, _, _, a_z, clear, e_lat, prog, _, _, slope = rec
             dt = max(0.0, t - prev[0])
-            az = (gz2 - w.g_ref) if t > GRACE_S else 0.0
+            az = a_z if t > GRACE_S else 0.0
             rough = E.C_ROUGH * az * az * dt
+            tilt = E.C_SLOPE * slope * slope * dt
             near = E.C_NEAR * max(0.0, E.NEAR_MARGIN - clear) * dt / E.DT
             dev = E.C_DEV * max(0.0, abs(e_lat) - E.DEV_FREE) ** 2 * dt
-            total += (prog - prev[8]) - E.C_TIME * dt - rough - near - dev
+            total += (prog - prev[8]) - E.C_TIME * dt - rough - tilt - near - dev
             ep["rough_meas"] += rough
+            ep["slope"] += tilt
             ep["near"] += near
             ep["dev"] += dev
             ep["e_max"] = max(ep["e_max"], abs(e_lat))    # how far it strayed (Log/61)
@@ -459,14 +531,15 @@ class BeamNGVecEnv(VecEnv):
         w = self.workers[k]
         with w.lock:
             last, weights = w.last, w.weights
-        _, mx, my, myaw, v, _, _, e_lat, _, idx, _ = last
+        _, mx, my, myaw, v, _, _, e_lat, _, idx, _, _ = last
         idx = int(idx)
-        e_yaw = (myaw - PATH[idx, 2] + math.pi) % (2.0 * math.pi) - math.pi
-        px, py = places_ahead(idx, mx, my)
+        e_yaw = (myaw - w.path.rows[idx, 2] + math.pi) % (2.0 * math.pi) - math.pi
+        px, py = places_ahead(w.path, idx, mx, my)
+        slope, heights = ground_ahead(w.ground, px, py, mx, my, myaw)
         # without the sign: a rough patch goes up and down, and from signed heights the policy
         # had not learned to see one after an hour (Log/79)
-        heights = np.abs(height_at(w.ground, px, py) - height_at(w.ground, mx, my)) / HEIGHT_SCALE
-        head = [v / V_REF, e_lat / 2.0, e_yaw / 0.5, *to_action(weights)]
+        heights = np.abs(heights) / HEIGHT_SCALE
+        head = [v / V_REF, e_lat / 2.0, e_yaw / 0.5, *to_action(weights), *(slope / SLOPE_SCALE)]
         tail = [min(self.vib[k], 5.0) / VIB_SCALE]
         if self.obs_hz:                                # 25 Hz -> +1, 15 Hz -> -1
             tail.append((self.rate[k] - 20.0) / 5.0)
@@ -476,16 +549,18 @@ class BeamNGVecEnv(VecEnv):
     def _finish(self, k, outcome, err=""):
         ep, w = self.ep[k], self.workers[k]
         ws = np.array(ep["w"]) if ep["w"] else np.array([self.w_start])
-        row = dict(round=self.round, car=k, track=w.track, outcome=outcome,
+        row = dict(round=self.round, car=k, level=w.level, track=w.track, outcome=outcome,
                    **{"return": round(ep["ret"], 3)}, progress=round(ep["progress"], 2),
                    time=round(ep["time"], 2), rough_meas=round(ep["rough_meas"], 3),
+                   slope_pen=round(ep["slope"], 3),
                    near_pen=round(ep["near"], 3),
                    dev_pen=round(ep["dev"], 3), smooth_pen=round(ep["smooth"], 3),
                    e_max=round(ep["e_max"], 3),
                    min_clear=round(ep["min_clear"], 3), vib_max=round(ep["vib_max"], 3),
                    **{f"w_{n}_mean": round(float(np.exp(np.log(ws[:, j]).mean())), 4)
                       for j, n in enumerate(E.W_NAMES)},
-                   decisions=ep["n"], hz=round(w.loops / max(ep["time"], 1e-6), 1), err=err)
+                   decisions=ep["n"], hz=round(w.loops / max(ep["time"], 1e-6), 1),
+                   damage=round(w.damage, 1), err=err)
         append_row(self.ep_csv, row)
         self.recent.append(row)
         return row
@@ -517,8 +592,9 @@ class BeamNGVecEnv(VecEnv):
             self.ep[k]["w"].append(w.weights)
             self.ep[k]["n"] += 1
         self.t_tick += DECISION_S
-        now = self._wait_until(self.t_tick)
-        round_over = now - self.round_t0 >= self.round_s
+        self._wait_until(self.t_tick)
+        # by the decisions, not by the clock's few ms: PPO's updates then keep step with the rounds
+        round_over = self.t_tick - self.round_t0 > self.round_s - 1e-6
         restart = []
         obs = np.zeros((N_CARS, self.obs_dim), dtype=np.float32)
         for k, w in enumerate(self.workers):

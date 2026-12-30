@@ -33,8 +33,9 @@ import numpy as np
 from beamngpy import BeamNGpy, Scenario, Vehicle, ProceduralCube
 
 from beamng_frame import cylinder, middle_state, reported_node
+from beamng_pedal import Pedal, send_controls
 from make_beamng_scenario import build as build_scenario
-from rl_scenarios import ground_height
+from rl_scenarios import V_REF, ground_height
 
 # ============ USER SETTINGS ============
 BNG_HOME = r"D:\BeamNG.tech.v0.38.5.0"   # folder containing tech.key
@@ -91,8 +92,6 @@ MAX_ACCEL = data["max_accel_abs"]      # m/s^2
 # Safety: stop if the vehicle deviates more than this distance from the path
 MAX_PATH_DEVIATION = 20.0   # metres
 
-# Speed ceiling (SAFETY) - clamp the target speed to prevent runaway.
-V_TARGET_MAX = 5.0          # m/s
 
 def quat_to_yaw(qx, qy, qz, qw):
     return math.atan2(2.0 * (qw * qz + qx * qy),
@@ -107,44 +106,6 @@ def load_path_csv(filepath):
             points.append((float(row["x"]), float(row["y"])))
     return points
 
-
-def accel_to_throttle_brake(accel_cmd, v, _state=[0.0]):
-    """
-    Converts the MPPI acceleration command to BeamNG throttle/brake.
-
-    The accel_cmd (m/s^2) produced by MPPI is used to compute a target
-    speed for the next step; a PI controller then generates BeamNG
-    throttle/brake actuator commands to track that target speed.
-
-    This correctly maps MPPI's longitudinal command to the BeamNG vehicle;
-    the earlier approach that bypassed MPPI with a pure PI has been removed.
-    """
-    dt = 0.05
-    # Convert the MPPI acceleration command to a speed target, with a preview horizon so
-    # that a brake command actually brakes. Throttle is deliberately gentle and clamped by
-    # THROTTLE_CAP: otherwise the etk800 gets near-full throttle from standstill, spins up,
-    # and the speed reading goes haywire, leaving the controller blind.
-    PREVIEW = 0.25         # s (tunable)
-    THROTTLE_CAP = 0.40    # upper throttle limit - prevents launch/wheelspin
-    v_meas = max(0.0, v)   # guard against glitchy/negative reading (spin) blinding throttle
-    v_target = v_meas + accel_cmd * PREVIEW
-    v_target = max(0.0, min(v_target, V_TARGET_MAX))
-
-    error = v_target - v_meas
-    _state[0] += error * dt
-    _state[0] = max(-1.0, min(_state[0], 1.0))   # anti-windup
-
-    Kp = 0.35
-    Ki = 0.10
-    u = Kp * error + Ki * _state[0]
-
-    if u >= 0:
-        throttle = min(u, THROTTLE_CAP)
-        brake = 0.0
-    else:
-        throttle = 0.0
-        brake = min(-u, 1.0)
-    return throttle, brake
 
 # Launches the C++/CUDA MPPI (MppiCpp.exe in "beamng" mode) with the folder of its scenario; it
 # reads config.json itself.
@@ -260,7 +221,7 @@ def import_roughness_terrain(bng, vehicle, zones, terrain_cfg, world_to_mppi,
         print(f"[Bridge] Ground material -> {material}.")
 
     # Put the car back on its start, 0.5 m above the highest ground within 3 m, as the RL
-    # environment does (beamng_cars.setup_ground): a higher drop dents the car (Log/41) and
+    # environment does (beamng_cars.to_start): a higher drop dents the car (Log/41) and
     # turned it by 8 deg here (Log/80). The imported ground sits at H - zmin.
     for _ in range(10):
         bng.control.step(1, wait=True)
@@ -523,6 +484,7 @@ def main():
 
         # State for steer slew-rate limiter (closure)
         _bridge_state = {}
+        pedal = Pedal(V_REF)
 
         t_start = time.time()
         last_print_step = 0
@@ -673,11 +635,11 @@ def main():
             _bridge_state['prev_steer'] = steer_norm
 
             # Apply MPPI's accel command to BeamNG (no bypass)
-            throttle, brake = accel_to_throttle_brake(accel_cmd, v)
+            throttle, brake = pedal(accel_cmd, v, time.perf_counter())
             debug_extra = f"u=(s{steer_rad:+.2f},a{accel_cmd:+.2f})"
 
             _t = time.perf_counter()
-            vehicle.control(steering=steer_norm, throttle=throttle, brake=brake)
+            send_controls(vehicle, steer_norm, throttle, brake)
             prof["apply"] += (time.perf_counter() - _t) * 1000
 
             run_log.write(f"{step_count},{time.time()-t_start:.3f},{solve_ms:.4f},"

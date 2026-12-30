@@ -1,13 +1,14 @@
 """plot_training.py - how a BeamNG training went, round by round (train_beamng.py's run).
 
 Reads rl_runs/<name>/episodes_beamng.csv (one row per episode) and the run's rl_config.json,
-and draws, per round (300 s of driving by all 8 cars):
+and draws, per round (train.round_s of driving by all 8 cars; tracks on several levels: the
+rounds take the levels in turn, and every level gets a column of its own, Log/91):
   (a) the return of the laps that ended (as PPO gets it, before VecNormalize's scaling),
   (b) how the laps ended: finished, or failed (collision, stuck, off the track),
-  (c) the obstacle and vibration weights and (d) the three tracking weights the policy picked
-      (geometric mean over its decisions), each per its centre, with the ends of the range.
-      Older runs: until Log/77 the weights of the two cost layers in (c), before Log/60 only
-      those,
+  (c) the obstacle, vibration and slope weights and (d) the three tracking weights the policy
+      picked (geometric mean over its decisions), each per its centre, with the ends of the
+      range. Older runs: no slope before Log/92, until Log/77 the weights of the two cost layers
+      in (c), before Log/60 only those,
   (e) the control rate (in real time a slower machine costs return, Log/44).
 The last round is left out: the training ended in it (or is still running).
 
@@ -40,23 +41,37 @@ def load(run_dir):
     return by, (rounds[:-1] if len(rounds) > 1 else rounds)
 
 
+def by_level(by, rounds):
+    """level -> the rounds driven there. Runs before Log/91 kept no level: our own tracks."""
+    out = {}
+    for k in rounds:
+        out.setdefault(by[k][0].get("level", "tech_ground"), []).append(k)
+    return out
+
+
+TRACKING = {"position": 20.0, "yaw": 40.0, "speed": 5.0}    # and their centres in Log/60-76
+
+
 def weight_names(by):
-    """The weights the run's episodes logged: rl_task.W_NAMES; step, rough, position, yaw,
-    speed in Log/60-77; obs, rough before."""
+    """The weights the run's episodes logged: rl_task.W_NAMES (no slope before Log/92); step,
+    rough, position, yaw, speed in Log/60-77; obs, rough before."""
     first = next(iter(by.values()))[0]
     return [c[2:-5] for c in first if c.startswith("w_") and c.endswith("_mean")]
 
 
-def weight_info(run_dir, names):
-    """Per weight: its centre and the ends of its action range per centre, from the run's
-    settings copy (the first copies of Log/60-76 have no tracking centres: 20 / 40 / 5)."""
-    a = json.load(open(os.path.join(run_dir, "rl_config.json"), encoding="utf-8"))["action"]
-    tracking = {"position": 20.0, "yaw": 40.0, "speed": 5.0}
+def weight_info(a, names):
+    """Per weight: its centre and the ends of its action range per centre, from the action
+    section of the run's settings copy. Before Log/92 that had the centres and the decades they
+    spanned (the first copies of Log/60-76 no tracking centres)."""
     info = {}
     for n in names:
-        down, up = ((a["tracking_decades_down"], a["tracking_decades_up"]) if n in tracking
+        if n in a:
+            lo, centre, hi = a[n]
+            info[n] = dict(centre=centre, lo=lo / centre, hi=hi / centre)
+            continue
+        down, up = ((a["tracking_decades_down"], a["tracking_decades_up"]) if n in TRACKING
                     else (a["span_decades"], a["span_decades"]))
-        info[n] = dict(centre=float(a.get(f"base_w_{n}", tracking.get(n))),
+        info[n] = dict(centre=float(a.get(f"base_w_{n}", TRACKING.get(n))),
                        lo=10.0 ** -float(down), hi=10.0 ** float(up))
     return info
 
@@ -95,17 +110,34 @@ def style(ax, title):
 
 def plot(run_dir, out):
     by, rounds = load(run_dir)
-    names = weight_names(by)
-    pr = per_round(by, rounds, names)
-    info = weight_info(run_dir, names)
+    names, levels = weight_names(by), by_level(by, rounds)
+    cfg = json.load(open(os.path.join(run_dir, "rl_config.json"), encoding="utf-8"))
+    info = weight_info(cfg["action"], names)
+    n = len(levels)
+    fig, axs = plt.subplots(5, n, figsize=(7.5 * n, 11), sharex=True, sharey="row", squeeze=False)
+    name = os.path.basename(os.path.normpath(run_dir))
+    fig.suptitle(f"{name}: training round by round (one round = {cfg['train']['round_s']:g} s, 8 cars)",
+                 x=0.02 / n, ha="left", fontsize=11, color=INK)
+    for j, (level, its) in enumerate(levels.items()):
+        plot_level(axs[:, j], per_round(by, its, names), names, info,
+                   f"{level}\n" if n > 1 else "", last=j == n - 1)
+    fig.tight_layout(rect=(0, 0, 1 - 0.1 / n, 0.97))
+    fig.savefig(out, dpi=130)
+    print(f"{'round':>5} {'laps':>4} {'return':>7} {'finished':>8} {'failed':>6} "
+          + " ".join(f"{n:>8}" for n in names) + f" {'Hz':>5}")
+    where = {k: level for level, its in levels.items() for k in its}
+    for p in per_round(by, rounds, names):
+        print(f"{p['round']:5d} {p['laps']:4d} {p['ret']:7.2f} {p['finished']:7.0f}% "
+              f"{p['failed']:5.0f}% " + " ".join(f"{p[f'w_{n}']:8.3g}" for n in names)
+              + f" {p['hz']:5.1f}" + (f"  {where[p['round']]}" if len(levels) > 1 else ""))
+    print(f"-> {out}")
+
+
+def plot_level(axs, pr, names, info, level, last):
+    """One column of the figure: the rounds of one level."""
     x = [p["round"] for p in pr]
     line = dict(linewidth=2, marker="o", markersize=4)
-    fig, axs = plt.subplots(5, 1, figsize=(7.5, 11), sharex=True)
-    name = os.path.basename(os.path.normpath(run_dir))
-    fig.suptitle(f"{name}: training round by round (one round = 300 s, 8 cars)",
-                 x=0.02, ha="left", fontsize=11, color=INK)
-
-    style(axs[0], "(a) return per lap that ended (as PPO gets it)")
+    style(axs[0], f"{level}(a) return per lap that ended (as PPO gets it)")
     axs[0].plot(x, [p["ret"] for p in pr], color=BLUE, **line)
 
     style(axs[1], "(b) how the laps ended [%]")
@@ -115,8 +147,9 @@ def plot(run_dir, out):
     axs[1].legend(frameon=False, fontsize=8, labelcolor=INK2, loc="center right")
 
     colours = [BLUE, ORANGE, "#2a9d8f"]
-    groups = ((axs[2], names[:2], f"(c) {names[0]} and {names[1]} weight per their centre (log scale)"),
-              (axs[3], names[2:], "(d) tracking weights per their centre (log scale)"))
+    others = [n for n in names if n not in TRACKING]
+    groups = ((axs[2], others, f"(c) {', '.join(others[:-1])} and {others[-1]} weight per their centre (log scale)"),
+              (axs[3], [n for n in names if n in TRACKING], "(d) tracking weights per their centre (log scale)"))
     for ax, group, title in groups:
         style(ax, title)
         if not group:
@@ -128,27 +161,18 @@ def plot(run_dir, out):
             c = info[n]["centre"]
             ax.plot(x, [p[f"w_{n}"] / c for p in pr], color=colours[j % len(colours)],
                     label=f"{n} (centre {c:g})", **line)
-        lo, hi = min(info[n]["lo"] for n in group), max(info[n]["hi"] for n in group)
-        for y, txt, ls in ((1.0, "centre", "--"), (lo, f"range end x{lo:g}", ":"),
-                           (hi, f"range end x{hi:g}", ":")):
+        ends = sorted({round(info[n][end], 6) for n in group for end in ("lo", "hi")})
+        for y, txt, ls in ((1.0, "centre", "--"), *((e, f"range end x{e:.3g}", ":") for e in ends)):
             ax.axhline(y, color=GREY, linewidth=1, linestyle=ls)
-            ax.annotate(txt, (1.0, y), xycoords=("axes fraction", "data"), xytext=(4, 0),
-                        textcoords="offset points", va="center", fontsize=7, color=INK2)
-        ax.set_ylim(lo / 1.4, hi * 1.4)
+            if last:
+                ax.annotate(txt, (1.0, y), xycoords=("axes fraction", "data"), xytext=(4, 0),
+                            textcoords="offset points", va="center", fontsize=7, color=INK2)
+        ax.set_ylim(ends[0] / 1.4, ends[-1] * 1.4)
         ax.legend(frameon=False, fontsize=8, labelcolor=INK2, loc="lower left", ncol=len(group))
 
     style(axs[4], "(e) control rate [Hz] (25 = full rate)")
     axs[4].plot(x, [p["hz"] for p in pr], color=BLUE, **line)
     axs[4].set_xlabel("round", color=INK2, fontsize=9)
-    fig.tight_layout(rect=(0, 0, 0.9, 0.97))
-    fig.savefig(out, dpi=130)
-    print(f"{'round':>5} {'laps':>4} {'return':>7} {'finished':>8} {'failed':>6} "
-          + " ".join(f"{n:>8}" for n in names) + f" {'Hz':>5}")
-    for p in pr:
-        print(f"{p['round']:5d} {p['laps']:4d} {p['ret']:7.2f} {p['finished']:7.0f}% "
-              f"{p['failed']:5.0f}% " + " ".join(f"{p[f'w_{n}']:8.3g}" for n in names)
-              + f" {p['hz']:5.1f}")
-    print(f"-> {out}")
 
 
 def main():

@@ -50,7 +50,7 @@ def run_case(name, mismatch=False, seed=0):
         while not done:
             _, term, trunc, info = env.step()
             done = term or trunc
-        return info, np.array(env.trace), env.state, env.path, env.dt, dict(env.scenario)
+        return info, np.array(env.trace), env.state, env.path.rows, env.dt, dict(env.scenario)
     finally:
         env.close()
 

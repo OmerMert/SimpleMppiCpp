@@ -6,8 +6,8 @@
 config.json's OBSTACLES_FILE (data/beamng_rl/scenario.json) is the master: obstacle circles
 [x, y, r] and roughness zones [x, y, R, A, wavelength], metres, MPPI frame, edited by hand.
 build() writes from it the folder MppiCpp.exe loads: the obstacles and the elevation map
-(rl_scenarios.ScenarioGenerator.write, as for the RL tracks). preview.png, next to the master,
-shows both. The bridge puts the same obstacles and the same ground into BeamNG.
+(rl_scenarios.write_scenario, as for the RL tracks). preview.png, next to the master, shows
+both. The bridge puts the same obstacles and the same ground into BeamNG.
 """
 import json
 import math
@@ -15,7 +15,7 @@ import os
 
 import numpy as np
 
-from rl_scenarios import KAPPA_REF, TER_RES, ScenarioGenerator
+from rl_scenarios import KAPPA_REF, OVAL, write_scenario, zone_ground
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
 
@@ -56,9 +56,9 @@ def save_preview(path, obstacles, ground, title, filepath):
     from matplotlib.colors import LinearSegmentedColormap
     from matplotlib.patches import Circle
 
-    h, x_min, y_min = ground                       # heights at the grid's corners
-    ext = [x_min - TER_RES / 2, x_min + (h.shape[1] - 0.5) * TER_RES,
-           y_min - TER_RES / 2, y_min + (h.shape[0] - 0.5) * TER_RES]
+    h, x_min, y_min, res = ground[:4]              # heights at the grid's corners
+    ext = [x_min - res / 2, x_min + (h.shape[1] - 0.5) * res,
+           y_min - res / 2, y_min + (h.shape[0] - 0.5) * res]
     top = max(0.05, float(np.abs(h).max()))
     low_high = LinearSegmentedColormap.from_list("h", ["#2a78d6", "#f7f6f3", "#c98500"])
     fig, ax = plt.subplots(figsize=(9, 5.5))
@@ -87,13 +87,12 @@ def build(out_dir=None, flat=False):
     obstacles, zones = read_master(master)
     if flat:
         zones = []
-    path = np.genfromtxt(os.path.join(PROJ, cfg["REF_PATH_FILE"]), delimiter=",", skip_header=1)
-    gen = ScenarioGenerator(path)
+    ground = zone_ground(OVAL, zones)
     if out_dir:
-        gen.write({"obstacles": obstacles, "roughness": zones}, out_dir)
+        write_scenario(out_dir, OVAL, ground, obstacles)
 
     rel = os.path.relpath(master, PROJ).replace("\\", "/")
-    save_preview(path, obstacles, gen.ground_map(zones),
+    save_preview(OVAL.rows, obstacles, ground,
                  f"{rel}: {len(obstacles)} engel, {len(zones)} engebe bölgesi",
                  os.path.join(os.path.dirname(master), "preview.png"))
 

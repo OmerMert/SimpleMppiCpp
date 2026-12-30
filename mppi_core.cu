@@ -87,9 +87,24 @@ __device__ BodyPose body_on_ground(float x, float y, float c, float s, const Gro
     return p;
 }
 
-// Height of BeamNG's accelerometer on that body.
-__device__ float gz_height(const BodyPose& p, const GroundModel& g) {
-    return p.z + p.pitch * g.car.gz_x + p.roll * g.car.gz_y;
+// Where BeamNG's accelerometer (gz2) is on that body.
+struct GzPoint {
+    float x, y, z;
+};
+
+__device__ GzPoint gz_point(float x, float y, float c, float s, const BodyPose& p,
+                            const GroundModel& g) {
+    float a = g.car.gz_x, b = g.car.gz_y;
+    return {x + a * c - b * s, y + a * s + b * c, p.z + p.pitch * a + p.roll * b};
+}
+
+// The part of the acceleration (ax, ay, az: world) it feels: along the body's own upward axis,
+// at right angles to the ground. Speeding up or turning on a slope lifts the car too, but along
+// the ground, and gives none (Log/82).
+__device__ float along_up(float ax, float ay, float az, float c, float s, const BodyPose& p) {
+    float ahead = ax * c + ay * s, left = ay * c - ax * s;
+    return (az - p.pitch * ahead - p.roll * left)
+         / sqrtf(1.0f + p.pitch * p.pitch + p.roll * p.roll);
 }
 
 // Smallest gap [m] between the car's underside and the ground; below 0 they touch.
@@ -111,6 +126,17 @@ __device__ bool impassable(float x, float y, float c, float s, const BodyPose& p
         || underbody_gap(x, y, c, s, p, g) < -g.car.max_scrape;
 }
 
+// Distance [m] from the car's body, a rectangle vl x vw around x, y, to an obstacle's edge; below
+// 0 = they touch. Exact (Log/82): until then nine points of the body stood for it, up to 0.5 m
+// too far, and a rock narrower than half the car could pass between them unseen.
+// As rl_scenarios.py clearance.
+__device__ float body_gap(float x, float y, float c, float s, const Obstacle& o, float vw, float vl) {
+    float dx = o.x - x, dy = o.y - y;
+    float ahead = fmaxf(fabsf(dx * c + dy * s) - 0.5f * vl, 0.0f);
+    float side = fmaxf(fabsf(dy * c - dx * s) - 0.5f * vw, 0.0f);
+    return sqrtf(ahead * ahead + side * side) - o.r;
+}
+
 __device__ float compute_cbf_cost(
     float x, float y, float yaw, 
     const Obstacle* obstacles, int num_obs,
@@ -118,36 +144,16 @@ __device__ float compute_cbf_cost(
     float influence_radius, float cbf_weight, float decay_rate) 
     {
     float total_barrier_cost = 0.0f;
-    
-    // Vehicle body key points (same footprint as the hard collision check).
-    float local_x[9] = {-0.5f*vl, -0.5f*vl, -0.5f*vl,  0.0f,      0.0f,     0.0f,     0.5f*vl, 0.5f*vl, 0.5f*vl};
-    float local_y[9] = {-0.5f*vw,  0.0f,     0.5f*vw,  0.5f*vw,  -0.5f*vw,  0.0f,     0.5f*vw, 0.0f,   -0.5f*vw};
     float c = cosf(yaw);
     float s = sinf(yaw);
 
     for(int i = 0; i < num_obs; ++i) {
-        float obs_x = obstacles[i].x;
-        float obs_y = obstacles[i].y;
-        float obs_r = obstacles[i].r;
-
-        // Closest approach of any body key point to the obstacle surface. Uses the
-        // footprint rather than a circumscribing circle: robot_radius =
-        // 0.5*sqrt(vw^2+vl^2) made a 4.8 m car a 3 m disk, which forced a ~4 m swerve
-        // to clear an obstacle and left the car stopped instead.
-        float min_h = 1e10f;
-        for(int p = 0; p < 9; ++p) {
-            float gpx = (local_x[p] * c - local_y[p] * s) + x;
-            float gpy = (local_x[p] * s + local_y[p] * c) + y;
-            float d = sqrtf((gpx - obs_x)*(gpx - obs_x) + (gpy - obs_y)*(gpy - obs_y));
-            float h = d - obs_r;
-            if (h < min_h) min_h = h;
+        float h = body_gap(x, y, c, s, obstacles[i], vw, vl);
+        if (h <= 0.0f) {
+            return 1000000000.0f;   // the body touches the obstacle -> collision
         }
-
-        if (min_h <= 0.0f) {
-            return 1000000000.0f;   // a key point is inside the obstacle -> collision
-        }
-        if (min_h < influence_radius) {
-            total_barrier_cost += cbf_weight * expf(-decay_rate * min_h);
+        if (h < influence_radius) {
+            total_barrier_cost += cbf_weight * expf(-decay_rate * h);
         }
     }
 
@@ -158,24 +164,9 @@ __device__ bool check_collision_gpu(
     float x, float y, float yaw, 
     const Obstacle* obstacles, int num_obs,
     float vw, float vl) {
-    
-    float local_x[9] = {-0.5f*vl, -0.5f*vl, -0.5f*vl,  0.0f,      0.0f,     0.0f,     0.5f*vl, 0.5f*vl, 0.5f*vl};
-    float local_y[9] = {-0.5f*vw,  0.0f,     0.5f*vw,  0.5f*vw,  -0.5f*vw,  0.0f,     0.5f*vw, 0.0f,   -0.5f*vw};
-
+    float c = cosf(yaw), s = sinf(yaw);
     for(int i = 0; i < num_obs; ++i) {
-
-        float r_sq = obstacles[i].r * obstacles[i].r;
-
-        for(int p = 0; p < 9; ++p) {
-            float global_px = (local_x[p] * cosf(yaw) - local_y[p] * sinf(yaw)) + x;
-            float global_py = (local_x[p] * sinf(yaw) + local_y[p] * cosf(yaw)) + y;
-
-            float dist_sq = (global_px - obstacles[i].x)*(global_px - obstacles[i].x) + (global_py - obstacles[i].y)*(global_py - obstacles[i].y);
-
-            if(dist_sq < r_sq) {
-                return true;
-            }
-        }
+        if (body_gap(x, y, c, s, obstacles[i], vw, vl) < 0.0f) return true;
     }
     return false;
 }
@@ -257,15 +248,18 @@ __global__ void mppi_rollout_kernel(
 
     int local_waypoint_idx = prev_waypoint_idx;
 
-    // The accelerometer's height and vertical speed at the start, for the vibration term below.
+    // The accelerometer's place and velocity at the start, for the vibration term below.
     const bool on_map = ground.height != nullptr;
     const float gz_gain = ground.car.gz_rate * dt / (1.0f + ground.car.gz_rate * dt);
-    float gz_z = 0.0f, gz_vz = 0.0f, a_z = 0.0f;
+    GzPoint gz = {0.0f, 0.0f, 0.0f};
+    float gz_vx = 0.0f, gz_vy = 0.0f, gz_vz = 0.0f, a_z = 0.0f;
     if (on_map) {
-        float c = cosf(yaw), s = sinf(yaw);
-        gz_z = gz_height(body_on_ground(x, y, c, s, ground), ground);
-        gz_vz = (gz_z - gz_height(body_on_ground(x - v * c * dt, y - v * s * dt, c, s, ground),
-                                  ground)) / dt;
+        float c = cosf(yaw), s = sinf(yaw), bx = x - v * c * dt, by = y - v * s * dt;
+        GzPoint before = gz_point(bx, by, c, s, body_on_ground(bx, by, c, s, ground), ground);
+        gz = gz_point(x, y, c, s, body_on_ground(x, y, c, s, ground), ground);
+        gz_vx = (gz.x - before.x) / dt;
+        gz_vy = (gz.y - before.y) / dt;
+        gz_vz = (gz.z - before.z) / dt;
     }
 
     for (int t = 0; t < T; ++t) {
@@ -334,11 +328,17 @@ __global__ void mppi_rollout_kernel(
         if (on_map) {
             float c = cosf(yaw), s = sinf(yaw);
             BodyPose body = body_on_ground(x, y, c, s, ground);
+            // Slope: how steep the car stands, uphill and sideways together (Log/92).
+            stage_cost += ground.w_slope * (body.pitch * body.pitch + body.roll * body.roll);
             // Vibration: the vertical acceleration as BeamNG measures it (gz2, a low-passed
             // signal), squared like the RL reward's roughness penalty.
-            float z = gz_height(body, ground), vz = (z - gz_z) / dt;
-            a_z += gz_gain * ((vz - gz_vz) / dt - a_z);
-            gz_z = z;
+            GzPoint q = gz_point(x, y, c, s, body, ground);
+            float vx = (q.x - gz.x) / dt, vy = (q.y - gz.y) / dt, vz = (q.z - gz.z) / dt;
+            a_z += gz_gain * (along_up((vx - gz_vx) / dt, (vy - gz_vy) / dt, (vz - gz_vz) / dt,
+                                       c, s, body) - a_z);
+            gz = q;
+            gz_vx = vx;
+            gz_vy = vy;
             gz_vz = vz;
             stage_cost += ground.w_vibration * a_z * a_z;
             // The car's own limits: a rollout beyond them is dropped, like one that hits an
@@ -418,12 +418,12 @@ extern "C" void launch_mppi_gpu(
     cudaMemcpy(d_path, h_ref_path, path_size * 4 * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_obs, h_obstacles, num_obs * sizeof(Obstacle), cudaMemcpyHostToDevice);
 
-    // Elevation map: optional; without it, or with both of its weights 0, the ground is flat.
+    // Elevation map: optional; without it, or with all of its costs 0, the ground is flat.
     GroundModel ground = *h_ground;
     float *d_height = nullptr;
     const int height_cells = ground.rows * ground.cols;
     if (ground.height != nullptr && ground.rows > 1 && ground.cols > 1 &&
-        (ground.w_vibration > 0.0f || ground.impassable_cost > 0.0f)) {
+        (ground.w_vibration > 0.0f || ground.w_slope > 0.0f || ground.impassable_cost > 0.0f)) {
         cudaMalloc(&d_height, height_cells * sizeof(float));
         cudaMemcpy(d_height, ground.height, height_cells * sizeof(float), cudaMemcpyHostToDevice);
     }

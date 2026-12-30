@@ -42,10 +42,11 @@ double vehicle_safety_margin;
 
 std::string ref_path_filepath;
 
-// The car on the elevation map (Log/78) and the costs of vibration and of ground it cannot
-// cross. The map itself and the obstacles come with a scenario (LoadScenario).
+// The car on the elevation map (Log/78) and the costs of vibration, of slope and of ground it
+// cannot cross. The map itself and the obstacles come with a scenario (LoadScenario).
 CarOnGround car_on_ground;
 double vibration_weight;
+double slope_weight;
 double impassable_ground_cost;
 
 
@@ -129,6 +130,7 @@ void ReadConfig() {
         }
     }
     vibration_weight       = cfg["VIBRATION_WEIGHT"];
+    slope_weight           = cfg["SLOPE_WEIGHT"];
     impassable_ground_cost = cfg["IMPASSABLE_GROUND_COST"];
 }
 
@@ -209,12 +211,12 @@ bool loadGrid(const std::string& filepath, std::vector<float>& out,
 
 // ==========================================================================
 // A scenario is a folder: the obstacles and the ground of one track, written by rl_scenarios.py
-// (ScenarioGenerator.write). The bridge names its folder on the command line; in server mode (RL
+// (write_scenario). The bridge names its folder on the command line; in server mode (RL
 // environment) a ResetPacket names a new one for every episode. Its scenario.json:
 //   {"obstacles": [[x, y, r], ...],                    the CBF's list
 //    "elevation_file": ".../elevation.csv",            the elevation map (Log/78): heights [m]
 //    "elevation_grid": {"res", "x_min", "y_min"},      at the corners of this grid
-//    "ref_path_file": "data/ovalpath.csv",             (optional)
+//    "ref_path_file": "data/ovalpath.csv",
 //    "mppi_seed": 12345}                               (optional)
 // mppi_seed restarts the sampling noise, so the same scenario gives the same run whatever came
 // before it in this process.
@@ -226,9 +228,7 @@ bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err
         if (!f.is_open()) throw std::runtime_error("can not open it");
         const json sc = json::parse(f);
 
-        if (sc.contains("ref_path_file")) {
-            mppi.set_ref_path(loadRefPath(sc["ref_path_file"].get<std::string>()));
-        }
+        mppi.set_ref_path(loadRefPath(sc.at("ref_path_file").get<std::string>()));
         mppi.set_obstacles(parseObstacles(sc.at("obstacles")));
 
         const std::string map_file = sc.at("elevation_file").get<std::string>();
@@ -254,7 +254,7 @@ bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err
 
 // ==========================================================================
 // Control loop, shared by the BeamNG bridge and the RL environment:
-//   1) receive the vehicle state (from the RL environment with the five cost weights)
+//   1) receive the vehicle state (from the RL environment with the six cost weights)
 //   2) compute the optimal control with MPPI
 //   3) send the control back
 // No vehicle dynamics are simulated here; the plant is BeamNG or the Python environment.
@@ -323,10 +323,10 @@ void SimulateBeamNG(MPPIController& mppi, SOCKET serverSocket, SOCKADDR_IN destA
             std::cout << "[BeamNG] Bridge sent stop signal (valid=0). Exiting." << std::endl;
             break;
         }
-        if (in.has_weights) {        // PPO's five weights, in the packet's order (UDP.h)
+        if (in.has_weights) {        // PPO's six weights, in the packet's order (UDP.h)
             mppi.set_cbf_weight(in.w[0]);
-            mppi.set_ground_costs(in.w[1], impassable_ground_cost);
-            const Vector4d w_track(in.w[2], in.w[2], in.w[3], in.w[4]);
+            mppi.set_ground_costs(in.w[1], in.w[2], impassable_ground_cost);
+            const Vector4d w_track(in.w[3], in.w[3], in.w[4], in.w[5]);
             mppi.set_tracking_weights(w_track, w_track);      // terminal = stage (user's choice)
         }
 
@@ -442,7 +442,7 @@ int main(int argc, char* argv[]) {
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
     mppi.set_ref_point_lr(ref_point_lr);
     mppi.set_car_on_ground(car_on_ground);
-    mppi.set_ground_costs(vibration_weight, impassable_ground_cost);
+    mppi.set_ground_costs(vibration_weight, slope_weight, impassable_ground_cost);
 
     if (!server) {
         std::string err = "no scenario folder: MppiCpp.exe <port> <port> beamng <folder>";
@@ -463,7 +463,7 @@ int main(int argc, char* argv[]) {
     std::cout << "[CONFIG] car on the elevation map: axles " << car_on_ground.axle_front << " / "
               << car_on_ground.axle_rear << " m, " << car_on_ground.n_under
               << " underbody points; per step " << vibration_weight << " x a_z^2, "
-              << impassable_ground_cost << " beyond the car's limits" << std::endl;
+              << slope_weight << " x slope^2, " << impassable_ground_cost << " beyond the car's limits" << std::endl;
 
     SimulateBeamNG(mppi, serverSocket, destAddr, server);
 

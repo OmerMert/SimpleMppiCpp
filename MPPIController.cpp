@@ -307,8 +307,10 @@ void MPPIController::set_elevation(const std::vector<float>& height, int rows, i
     ground.y_min = y_min;
 }
 
-void MPPIController::set_ground_costs(double vibration_weight, double impassable_cost) {
+void MPPIController::set_ground_costs(double vibration_weight, double slope_weight,
+                                      double impassable_cost) {
     ground.w_vibration = vibration_weight > 0.0 ? (float)vibration_weight : 0.0f;
+    ground.w_slope = slope_weight > 0.0 ? (float)slope_weight : 0.0f;
     ground.impassable_cost = impassable_cost > 0.0 ? (float)impassable_cost : 0.0f;
 }
 

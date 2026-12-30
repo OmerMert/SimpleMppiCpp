@@ -67,8 +67,9 @@ import beamng_cars  # noqa: E402
 import rl_task as E  # noqa: E402
 from beamng_cars import (BNG_HOME, BNG_USER, CFG, PROJ, WATCH, Car, append_row,  # noqa: E402
                          read_fps_settings, restore_fps_settings, set_realtime)
+from beamng_pedal import send_controls  # noqa: E402
 from make_beamng_scenario import master_path, read_master  # noqa: E402
-from rl_scenarios import ScenarioGenerator, ground_height  # noqa: E402
+from rl_scenarios import OVAL, ground_height, write_scenario, zone_ground  # noqa: E402
 
 OUT = os.path.join(PROJ, "runs", "speed_test")
 DT = CFG["delta_t"]
@@ -121,8 +122,7 @@ class Mppi(beamng_cars.Mppi):
 def start_mppis(n):
     """n MPPIs with the master's obstacles on flat ground, loaded and ready."""
     mppis = [Mppi(k) for k in range(n)]
-    scn_dir = ScenarioGenerator(E.PATH).write({"obstacles": OBSTACLES, "roughness": []},
-                                              os.path.join(OUT, "scenario"))
+    scn_dir = write_scenario(os.path.join(OUT, "scenario"), OVAL, zone_ground(OVAL, []), OBSTACLES)
     try:
         for m in mppis:
             m.load(scn_dir)
@@ -139,7 +139,7 @@ def make_scenario(bng, name, cars, obstacles):
     bridge's MPPI -> world mapping for the (0, 0) spot, deterministic 20 Hz while loading."""
     scn = Scenario("tech_ground", name)
     for c in cars:
-        scn.add_vehicle(c.veh, pos=c.spawn, rot_quat=(0.0, 0.0, 0.0, 1.0))
+        scn.add_vehicle(c.veh, **c.start)
     for oi, (ox, oy, r) in enumerate(obstacles):
         scn.add_procedural_mesh(ProceduralCylinder(pos=(oy, -ox, 1.0), radius=r, height=2.0,
                                                    name=f"obstacle_{oi}"))
@@ -198,12 +198,12 @@ def drive(bng, cars, mppis, clock, pool):
             m.send(i, *s)
         rep = [m.recv(i) for m in mppis]
         td = time.perf_counter()
-        cmd = [c.command(r[1], r[2], s[3]) for c, r, s in zip(cars, rep, st)]
+        cmd = [c.command(r[1], r[2], s[3], i * DT) for c, r, s in zip(cars, rep, st)]
         if par:
-            list(pool.map(lambda cu: cu[0].veh.control(**cu[1]), zip(cars, cmd)))
+            list(pool.map(lambda cu: send_controls(cu[0].veh, **cu[1]), zip(cars, cmd)))
         else:
             for c, u in zip(cars, cmd):
-                c.veh.control(**u)
+                send_controls(c.veh, **u)
         te = time.perf_counter()
         bng.control.step(1, wait=True)
         tf = time.perf_counter()
@@ -246,7 +246,6 @@ def run_loop(bng, launch, clock, n, stamp, raw, pool):
         make_scenario(bng, f"speed_{name}", cars, OBSTACLES)
         for c in cars:
             c.veh.sensors.poll("state")
-            c.calibrate()
         row["load_s"] = round(time.perf_counter() - t0, 1)
         WATCH.beat()
         t1 = time.perf_counter()
@@ -299,7 +298,7 @@ def car_loop(car, mppi, stop, out):
             mppi.send(i, *s)
             r = mppi.recv(i)
             tc = time.perf_counter()
-            car.veh.control(**car.command(r[1], r[2], s[3]))
+            send_controls(car.veh, **car.command(r[1], r[2], s[3], ta))
             td = time.perf_counter()
             # (wall start, poll ms, mppi ms, control ms, solve ms, mx, my, myaw, v)
             out["rec"].append((ta, (tb - ta) * 1e3, (tc - tb) * 1e3, (td - tc) * 1e3, r[3])
@@ -431,7 +430,6 @@ def run_realtime(bng, launch, clock, n, stamp, raw):
         make_scenario(bng, f"rt_{name}", cars, OBSTACLES)
         for c in cars:
             c.veh.sensors.poll("state")
-            c.calibrate()
         row["load_s"] = round(time.perf_counter() - t0, 1)
         WATCH.beat()
         mppis = start_mppis(n)
@@ -523,7 +521,7 @@ def measure_resets(bng, launch, stamp, raw):
         print(f"  drive-off failed: {e}")
 
     def teleport():
-        car.veh.teleport(pos=car.spawn, rot_quat=(0.0, 0.0, 0.0, 1.0), reset=True)
+        car.veh.teleport(**car.start, reset=True)
         settle()
     timed("teleport_reset+10steps", teleport)
 
@@ -541,8 +539,8 @@ def measure_resets(bng, launch, stamp, raw):
 
         def imp():
             import_terrain(bng, grid, n_px, 0.5, zmin, zmax, half)
-            car.veh.teleport(pos=(car.spawn[0], car.spawn[1], 0.5 + zmax + 1.0),
-                             rot_quat=(0.0, 0.0, 0.0, 1.0), reset=True)
+            car.set_start(*SLOTS[0], zmax + 1.0)
+            car.veh.teleport(**car.start, reset=True)
             settle(30)
         timed(f"terrain_{n_px}px_import+30steps", imp)
 

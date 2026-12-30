@@ -4,13 +4,15 @@ beamng_cars.py - BeamNG with several cars, each driven by its own MPPI.
 The BeamNG side of the RL environment (beamng_rl_env.py):
   * BeamNG: where it is installed, its frame-limit settings (put back after a run), and a
     watchdog that kills everything if BeamNG stops answering (beamngpy has no timeouts).
-  * Car: one etk800 with the bridge's frame transform and control mapping (beamng_bridge.py).
+  * Car: one etk800 with the bridge's frame transform and steering (beamng_bridge.py), and the pedal
+    both use (beamng_pedal.py, which also hands the controls to BeamNG).
   * Mppi: one MppiCpp.exe per car, in server mode on its own UDP port pair. A ResetPacket
     loads a layout (scenario.json + its elevation map); every control step sends the state and
     the cost weights and gets steering and acceleration back (protocol: rl_task.py).
-  * The scene: every car on its own copy of the oval on the tech_ground level (SLOTS,
-    rl_config.json beamng section), the obstacles as cylinders, the roughness zones as one
-    heightmap under all ovals.
+  * The scene. Our own tracks: every car on its own copy of the oval on the tech_ground level
+    (SLOTS, rl_config.json beamng section), the obstacles as cylinders, the roughness zones as
+    one heightmap under all ovals. Routes on another level (Log/82): only the cars; the level
+    stays as it is.
   * Realtime: a 50 fps limit like the bridge and the simulation on its own clock.
 
 Until Log/56 these parts lived in the measurement scripts of Log/38 and Log/41;
@@ -33,15 +35,14 @@ from beamngpy import Scenario, Vehicle
 
 import rl_task as E
 from beamng_frame import cylinder, middle_state, reported_node
-from rl_scenarios import TER_RES, TER_ZCLAMP, ground_height
+from beamng_level import BNG_HOME, BNG_USER, to_mppi
+from beamng_pedal import Pedal
+from rl_scenarios import TER_RES, TER_ZCLAMP, V_REF, ground_height
 from rl_settings import RL
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
-BNG_HOME = r"D:\BeamNG.tech.v0.38.5.0"   # as in beamng_bridge.py
-BNG_USER = r"D:\BeamNg"
 EXE = os.path.join(PROJ, "MppiCpp.exe")
 CFG = E.CFG                               # the controller's config.json
-DT = E.DT                                 # control step [s]
 MAX_STEER = CFG["max_steer_abs"]
 
 N_CARS = int(RL["beamng"]["n_cars"])
@@ -78,8 +79,9 @@ class Watchdog(threading.Thread):
         super().__init__(daemon=True)
         self.last, self.what, self.bng, self.procs = time.monotonic(), "start", None, []
 
-    def beat(self, what=None):
-        self.last = time.monotonic()
+    def beat(self, what=None, extra=0):
+        """Something moved. extra: the next step may take so many seconds more than LIMIT."""
+        self.last = time.monotonic() + extra
         if what:
             self.what = what
 
@@ -181,69 +183,49 @@ def quat_to_yaw(qx, qy, qz, qw):
 class Car:
     """One etk800 with the bridge's frame transform and control mapping."""
 
-    def __init__(self, k, x0, y0):
-        self.k, self.spawn = k, (float(x0), float(y0), 0.5)
+    def __init__(self, k, x0, y0, z0=0.0, yaw0=0.0):
+        self.k = k
         self.veh = Vehicle(f"car{k}", model="etk800", license=f"RL{k}")
-        self.steer, self.integ = 0.0, 0.0
+        self.pedal = Pedal(V_REF)
+        self.set_start(x0, y0, z0, yaw0)
 
-    def calibrate(self):                     # beamng_bridge.py "Spawn calibration"
-        s = self.veh.sensors["state"]
-        yaw0 = quat_to_yaw(*s["rotation"])
-        self.yaw_off = -yaw0
-        pr = -(-math.pi / 2 + yaw0)
-        self.c, self.s = math.cos(pr), math.sin(pr)
-        nx, ny = reported_node(0.0, 0.0, 0.0)          # MPPI (0, 0) = where the middle stands
-        self.x0 = s["pos"][0] - self.c * nx - self.s * ny
-        self.y0 = s["pos"][1] + self.s * nx - self.c * ny
+    def set_start(self, x0, y0, z0=0.0, yaw0=0.0):
+        """Where the car starts (self.start: BeamNG's position and rotation): its middle at the world
+        point (x0, y0), 0.5 m above the height z0 (a higher drop dents it, Log/41), with MPPI
+        heading yaw0. (x0, y0) is the origin of the car's MPPI frame, in which its obstacles and
+        its ground are given; heading 0 is the identity quaternion, and BeamNG's quaternions turn
+        the other way round."""
+        self.x0, self.y0, self.yaw0 = float(x0), float(y0), float(yaw0)
+        self.start = dict(pos=(*to_world(x0, y0, *reported_node(0.0, 0.0, yaw0)), z0 + 0.5),
+                          rot_quat=(0.0, 0.0, -math.sin(0.5 * yaw0), math.cos(0.5 * yaw0)))
+        self.reset_controls()
+
+    def reset_controls(self):
+        self.steer = 0.0
+        self.pedal.reset()
 
     def mppi_state(self):                    # beamng_bridge.py world_to_mppi + signed v
         """(x, y, yaw, v) of the car's middle, the MPPI's state point."""
         s = self.veh.sensors["state"]
-        px, py, _ = s["pos"]
-        vx, vy, _ = s["vel"]
-        dx, dy = px - self.x0, py - self.y0
-        mx, my = self.c * dx - self.s * dy, self.s * dx + self.c * dy
-        myaw = -(quat_to_yaw(*s["rotation"]) + self.yaw_off)
+        mx, my = to_mppi((self.x0, self.y0), *s["pos"][:2])
+        vmx, vmy = to_mppi((0.0, 0.0), *s["vel"][:2])
+        myaw = -quat_to_yaw(*s["rotation"])
         myaw = (myaw + math.pi) % (2 * math.pi) - math.pi
-        vmx, vmy = self.c * vx - self.s * vy, self.s * vx + self.c * vy
         mx, my, myaw, v = middle_state(mx, my, myaw, vmx * math.cos(myaw) + vmy * math.sin(myaw),
                                        vmy * math.cos(myaw) - vmx * math.sin(myaw))
         return mx, my, myaw, (0.0 if abs(v) < 0.1 else v)
 
-    def command(self, steer_rad, accel, v):  # bridge: steer sign + slew, accel -> PI
+    def command(self, steer_rad, accel, v, t):         # bridge: steer sign + slew, pedal
         raw = max(-1.0, min(1.0, -steer_rad / MAX_STEER))
         self.steer += max(-0.30, min(0.30, raw - self.steer))
-        v_meas = max(0.0, v)
-        err = max(0.0, min(v_meas + accel * 0.25, 5.0)) - v_meas
-        self.integ = max(-1.0, min(1.0, self.integ + err * DT))
-        u = 0.35 * err + 0.10 * self.integ
-        thr, brk = (min(u, 0.40), 0.0) if u >= 0 else (0.0, min(-u, 1.0))
-        return dict(steering=self.steer, throttle=thr, brake=brk)
-
-
-def set_nominal_frame(car):
-    """MPPI frame = the car's slot (identity quaternion), the frame the physical obstacles
-    and bumps were built in. Returns where the car stands in it (x, y [m], yaw [deg]; ~0) for
-    the log."""
-    car.veh.sensors.poll("state")
-    car.x0, car.y0 = car.spawn[0], car.spawn[1]
-    car.yaw_off = 0.0
-    pr = math.pi / 2                       # -(VEHICLE_FORWARD_OFFSET + 0)
-    car.c, car.s = math.cos(pr), math.sin(pr)
-    car.steer, car.integ = 0.0, 0.0
-    x, y, yaw, _ = car.mppi_state()
-    return x, y, math.degrees(yaw)
+        throttle, brake = self.pedal(accel, v, t)
+        return dict(steering=self.steer, throttle=throttle, brake=brake)
 
 
 def to_world(x0, y0, mx, my):
-    """The bridge's nominal transform for a car spawned at (x0, y0), identity quaternion."""
+    """The world point of MPPI (mx, my) for a car whose start is at (x0, y0): the bridge's nominal
+    transform (its inverse: beamng_level.to_mppi)."""
     return x0 + my, y0 - mx
-
-
-def start_pos(x0, y0, z=0.5):
-    """The position to give BeamNG so that the car's middle stands at (x0, y0), identity
-    quaternion."""
-    return (*to_world(x0, y0, *reported_node(0.0, 0.0, 0.0)), z)
 
 
 # ---------------------------------------------------------------- the car's controller
@@ -292,7 +274,7 @@ class Mppi:
         raise RuntimeError(f"MppiCpp on port {self.port_cpp} did not answer the ResetPacket")
 
     def solve(self, t, s, w):
-        """State s = (x, y, yaw, v) and the five weights w (rl_task.W_NAMES) -> ControlPacket
+        """State s = (x, y, yaw, v) and the six weights w (rl_task.W_NAMES) -> ControlPacket
         (t, steer, accel, solve_ms, flag)."""
         x, y, yaw, v = s
         self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, 0, *w),
@@ -310,18 +292,16 @@ class Mppi:
 
 
 # ---------------------------------------------------------------- the scene
-def load_layout_scenario(bng, name, cars, circles):
-    """Cars at their slots (identity quaternion), the layout's obstacle cylinders at every
-    oval (circles: one array per car, or one shared); deterministic 20 Hz while loading,
-    as the bridge."""
-    scn = Scenario("tech_ground", name)
+def load_scene(bng, name, level, cars, circles=()):
+    """The cars at their starts on a level of BeamNG, and for our own tracks the obstacle
+    cylinders of every car's track (circles: one array per car); deterministic 20 Hz while
+    loading, as the bridge."""
+    scn = Scenario(level, name)
     for c in cars:
-        scn.add_vehicle(c.veh, pos=start_pos(*c.spawn), rot_quat=(0.0, 0.0, 0.0, 1.0))
-    for c in cars:
-        mine = circles[c.k] if isinstance(circles, list) else circles    # per car or shared
+        scn.add_vehicle(c.veh, **c.start)
+    for c, mine in zip(cars, circles):
         for oi, (ox, oy, r) in enumerate(mine):
-            wx, wy = to_world(c.spawn[0], c.spawn[1], ox, oy)
-            scn.add_procedural_mesh(cylinder(wx, wy, r, f"obs_{c.k}_{oi}"))
+            scn.add_procedural_mesh(cylinder(*to_world(c.x0, c.y0, ox, oy), r, f"obs_{c.k}_{oi}"))
     scn.make(bng)
     bng.settings.set_deterministic(20)
     bng.scenario.load(scn)
@@ -395,36 +375,57 @@ def import_heightmap(bng, H, zmin, zmax):
                            f"ground at the starts {vals[1:]} (expected {expect})")
 
 
-def ground_z(hmap, x, y, r=3.0):
-    """Highest ground [m, world z] within r of (x, y): the imported terrain sits at
-    H - zmin; without a heightmap the level's own flat ground is at 0."""
+def import_ground(bng, zone_lists):
+    """The ground of our own tracks: the bumps of zone_lists[k] under oval k. Returns the world
+    height of the elevation maps' 0: the imported terrain sits at H - zmin; without a rough zone
+    the level's own flat ground stays, at 0."""
+    hmap = build_heightmap_slots(zone_lists)
     if hmap is None:
         return 0.0
-    H, zmin, _ = hmap
-    i0, i1 = [int(np.clip((v + TER_HALF) / TER_RES, 0, TER_N)) for v in (x - r, x + r + TER_RES)]
-    j0, j1 = [int(np.clip((v + TER_HALF) / TER_RES, 0, TER_N)) for v in (y - r, y + r + TER_RES)]
-    return float(H[i0:i1, j0:j1].max() - zmin)
+    H, zmin, zmax = hmap
+    import_heightmap(bng, H, zmin, zmax)
+    material = CFG["TERRAIN"].get("material")
+    if material and material != "Grass":                # as the bridge
+        bng.control.queue_lua_command(
+            "local t = core_terrain.getTerrain(); "
+            "if t then local ms = t:getMaterials(); "
+            "for i = 1, #ms do "
+            f"if ms[i]:getInternalName() == 'Grass' then t:updateMaterial(i-1, '{material}') end "
+            "end end")
+    bng.control.step(10, wait=True)
+    return -zmin
 
 
-def setup_ground(bng, cars, hmap):
-    """Bumps (if any) under every oval, then put every car back on its start, 0.5 m above
-    the ground like the original spawn (a higher drop dents the car; paused clock)."""
+def check_ground(bng, car, path, ground, n=20):
+    """Does BeamNG's terrain have the elevation map's heights? Asks for n corners of the map along
+    the path; a map that is turned, shifted or of another level would drive the car blind."""
+    p = path.rows[np.linspace(0, path.n - 1, n).astype(int)]
+    c = np.round((p[:, 0] - ground.x_min) / ground.res).astype(int)
+    r = np.round((p[:, 1] - ground.y_min) / ground.res).astype(int)
+    wx, wy = to_world(car.x0, car.y0, ground.x_min + c * ground.res, ground.y_min + r * ground.res)
+    z = bng.control.queue_lua_command(
+        "local out = {} "
+        f"for _, q in ipairs({{{','.join(f'{{{x:.4f},{y:.4f}}}' for x, y in zip(wx, wy))}}}) do "
+        "table.insert(out, string.format('%.4f', core_terrain.getTerrainHeight(vec3(q[1], q[2], 0)) or -999)) end "
+        "return table.concat(out, ',')", response=True)
+    off = np.abs(np.array([float(v) for v in str(z).split(",")]) - ground.z0 - ground.h[r, c])
+    if off.max() > 0.02:
+        raise RuntimeError(f"BeamNG's ground differs from the elevation map by up to {off.max():.3f} m")
+
+
+def to_start(bng, cars):
+    """Every car on its start, undamaged and at rest (paused clock). Standing still without
+    throttle BeamNG's automatic holds the car with the brake, on a slope too."""
     bng.settings.set_deterministic(20)
-    if hmap is not None:
-        H, zmin, zmax = hmap
-        import_heightmap(bng, H, zmin, zmax)
-        material = CFG["TERRAIN"].get("material")
-        if material and material != "Grass":            # as the bridge
-            bng.control.queue_lua_command(
-                "local t = core_terrain.getTerrain(); "
-                "if t then local ms = t:getMaterials(); "
-                "for i = 1, #ms do "
-                f"if ms[i]:getInternalName() == 'Grass' then t:updateMaterial(i-1, '{material}') end "
-                "end end")
-        bng.control.step(10, wait=True)
     for c in cars:
-        c.veh.teleport(pos=start_pos(*c.spawn[:2], ground_z(hmap, *c.spawn[:2]) + 0.5),
-                       rot_quat=(0.0, 0.0, 0.0, 1.0), reset=True)
+        c.veh.teleport(**c.start, reset=True)
     for c in cars:
         c.veh.control(throttle=0.0, brake=0.0, steering=0.0)
     bng.control.step(40, wait=True)
+    for c in cars:
+        c.veh.sensors.poll("state")
+        x, y, yaw, _ = c.mppi_state()
+        turn = math.degrees(abs((yaw - c.yaw0 + math.pi) % (2.0 * math.pi) - math.pi))
+        if math.hypot(x, y) > 0.5 or turn > 5.0:         # so far at most 2 cm and 0.2 deg
+            raise RuntimeError(f"car {c.k} stands {math.hypot(x, y):.2f} m and {turn:.1f} deg "
+                               "from its start")

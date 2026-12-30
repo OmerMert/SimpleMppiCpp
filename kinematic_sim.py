@@ -2,7 +2,7 @@
 
 No simulator and no RL: the C++ MPPI (server mode, rl_task.py's protocol) drives the
 kinematic bicycle it assumes itself, optionally with model mismatch drawn once per run
-(steering gain, steering delay, speed lag, yaw noise). The five weights are fixed for the
+(steering gain, steering delay, speed lag, yaw noise). The six weights are fixed for the
 run. A run is repeatable: the layout, the mismatch and the MPPI's sampling noise all come
 from its seed. Reward and episode rules are the RL task's (rl_task.py), so a run's return
 means the same as in the RL evaluations.
@@ -22,7 +22,9 @@ from collections import deque
 import numpy as np
 
 import rl_task as E
-from rl_scenarios import ScenarioGenerator, kappa_field, path_arclength, path_normals
+from beamng_level import ground_under_car
+from rl_scenarios import (OVAL, ScenarioGenerator, clearance, kappa_field, track_scene,
+                          write_scenario)
 
 # Model mismatch per run, drawn uniformly from these ranges (Log/22): steering gain [-],
 # steering delay [control steps, both ends included], speed lag [s], yaw-rate noise [rad/s].
@@ -94,17 +96,10 @@ class KinematicSim:
     def __init__(self, env_id=0, base_port=5100, randomize_plant=True, scenario_kwargs=None,
                  weights=E.W_CENTER, exe=None, seed=None):
         self.env_id = env_id
-        self.cfg, self.path = E.load_cfg()
-        self.s_path = path_arclength(self.path)
-        self.normals = path_normals(self.path)
-        self.n_path = len(self.path)
-        self.dt = float(self.cfg["delta_t"])
-        fp = self.cfg.get("VEHICLE_FOOTPRINT", {})
-        m = float(fp.get("safety_margin_rate", 1.0))
-        self.vw, self.vl = float(fp.get("width", 1.9)) * m, float(fp.get("length", 4.5)) * m
+        self.cfg, self.dt, self.path = E.CFG, E.DT, OVAL
         self.randomize_plant = randomize_plant
         self.weights = tuple(weights)             # in the order of rl_task.W_NAMES
-        self.gen = ScenarioGenerator(self.path, **(scenario_kwargs or {}))
+        self.gen = ScenarioGenerator(OVAL.rows, **(scenario_kwargs or {}))
         self.scn_dir = os.path.join(E.WORK_DIR, "scenarios", f"env{env_id}")
 
         # controller process + socket
@@ -166,20 +161,9 @@ class KinematicSim:
 
     # --- geometry ------------------------------------------------------------------------
     def _nearest(self, x, y):
-        seg = self.path[self.idx:min(self.n_path, self.idx + E.SEARCH_FWD), :2]
+        seg = self.path.rows[self.idx:self.idx + E.SEARCH_FWD, :2]
         self.idx += int(np.argmin((seg[:, 0] - x) ** 2 + (seg[:, 1] - y) ** 2))
         return self.idx
-
-    def _clearance(self, x, y, yaw):
-        if not self.circles.size:
-            return float("inf")
-        bx = 0.5 * self.vl * np.array([-1., -1., -1., 0., 0., 0., 1., 1., 1.])
-        by = 0.5 * self.vw * np.array([-1., 0., 1., 1., -1., 0., 1., 0., -1.])
-        c, s = math.cos(yaw), math.sin(yaw)
-        px, py = x + bx * c - by * s, y + bx * s + by * c
-        d = np.hypot(px[:, None] - self.circles[None, :, 0],
-                     py[:, None] - self.circles[None, :, 1]) - self.circles[None, :, 2]
-        return float(d.min())
 
     # --- runs ----------------------------------------------------------------------------
     def reset(self, seed=None, scenario=None):
@@ -189,17 +173,19 @@ class KinematicSim:
         # The MPPI's sampling noise is part of the run too: drawn from the run's rng, it
         # makes a seeded run fully repeatable.
         self.scenario.setdefault("mppi_seed", int(self.rng.integers(0, 2**31 - 1)))
-        self.gen.write(self.scenario, self.scn_dir)
+        self.path, self.ground = track_scene(self.scenario)
+        write_scenario(self.scn_dir, self.path, self.ground, self.scenario["obstacles"],
+                       self.scenario["mppi_seed"])
         self.circles = np.array(self.scenario["obstacles"], dtype=float).reshape(-1, 3)
         self._load_scenario(self.scn_dir)
 
         self.plant = Plant(self.cfg, self.rng, self.randomize_plant)
-        p = self.path[0]
+        p = self.path.rows[0]
         self.state = (float(p[0]), float(p[1]), float(p[2]), float(p[3]))
         self.idx, self.t, self.steps = 0, 0.0, 0
         self.progress_hist = deque([0.0], maxlen=E.STUCK_WINDOW + 1)
         self.trace = []
-        self.ep = {"return": 0.0, "progress": 0.0, "rough_pen": 0.0, "near_pen": 0.0,
+        self.ep = {"return": 0.0, "progress": 0.0, "rough_pen": 0.0, "slope_pen": 0.0, "near_pen": 0.0,
                    "dev_pen": 0.0, "min_clear": float("inf"), "max_az": 0.0,
                    "solve_ms": [], "outcome": None}
         return {"plant": self.plant.params()}
@@ -209,7 +195,7 @@ class KinematicSim:
         for _ in range(E.DECISION_STEPS):
             steer, accel, solve_ms = self._solve(self.t, self.state)
             self.ep["solve_ms"].append(solve_ms)
-            s_before = self.s_path[self.idx]
+            s_before = self.path.s[self.idx]
             self.state = self.plant.step(self.state, steer, accel)
             self.t += self.dt
             self.steps += 1
@@ -217,21 +203,24 @@ class KinematicSim:
             if self.record:
                 self.trace.append((x, y, v))
             self._nearest(x, y)
-            progress = self.s_path[self.idx] - s_before
+            progress = self.path.s[self.idx] - s_before
             self.progress_hist.append(self.progress_hist[-1] + progress)
 
             a_z = float(kappa_field(x, y, self.scenario["roughness"])) * v * v
-            clear = self._clearance(x, y, yaw)
-            p = self.path[self.idx]
-            e_lat = abs((x - p[0]) * self.normals[self.idx, 0] + (y - p[1]) * self.normals[self.idx, 1])
+            clear = float(clearance(x, y, yaw, self.circles))
+            p, n = self.path.rows[self.idx], self.path.normals[self.idx]
+            e_lat = abs((x - p[0]) * n[0] + (y - p[1]) * n[1])
             r_rough = E.C_ROUGH_MODEL * a_z ** 2 * self.dt
+            stands = ground_under_car(self.ground, x, y, yaw)
+            r_slope = E.C_SLOPE * float(stands["pitch"] ** 2 + stands["roll"] ** 2) * self.dt
             r_near = E.C_NEAR * max(0.0, E.NEAR_MARGIN - clear)
             r_dev = E.C_DEV * max(0.0, e_lat - E.DEV_FREE) ** 2 * self.dt
-            reward += progress - E.C_TIME * self.dt - r_rough - r_near - r_dev
+            reward += progress - E.C_TIME * self.dt - r_rough - r_slope - r_near - r_dev
 
             ep = self.ep
             ep["progress"] += progress
             ep["rough_pen"] += r_rough
+            ep["slope_pen"] += r_slope
             ep["near_pen"] += r_near
             ep["dev_pen"] += r_dev
             ep["min_clear"] = min(ep["min_clear"], clear)
@@ -245,7 +234,7 @@ class KinematicSim:
             elif (len(self.progress_hist) > E.STUCK_WINDOW and
                   self.progress_hist[-1] - self.progress_hist[0] < E.STUCK_PROGRESS):
                 outcome = "stuck"
-            elif self.idx >= self.n_path - 4:
+            elif self.idx >= self.path.n - 4:
                 outcome = "finished"
             if outcome:
                 reward += E.R_FINISH if outcome == "finished" else -E.R_FAIL
@@ -262,7 +251,8 @@ class KinematicSim:
         if terminated or truncated:
             ep = self.ep
             info = {"outcome": ep["outcome"], "return": ep["return"], "progress": ep["progress"],
-                    "time": self.t, "rough_pen": ep["rough_pen"], "near_pen": ep["near_pen"],
+                    "time": self.t, "rough_pen": ep["rough_pen"], "slope_pen": ep["slope_pen"],
+                    "near_pen": ep["near_pen"],
                     "dev_pen": ep["dev_pen"], "min_clear": ep["min_clear"], "max_az": ep["max_az"],
                     "solve_ms_median": float(np.median(ep["solve_ms"]))}
         return float(reward), terminated, truncated, info

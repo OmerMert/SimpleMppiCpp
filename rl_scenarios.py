@@ -1,4 +1,4 @@
-"""Tracks along the reference path: the obstacles, the ground and its elevation map, track files.
+"""Tracks: the path, the obstacles, the ground and its elevation map, track files.
 
 A layout is drawn from a seeded generator, so it is reproducible from its seed. Since
 Log/52 the RL training and evaluation drive TRACK FILES (data/beamng_rl/tracks/, written
@@ -11,6 +11,13 @@ the track files and the stall tests' seeded cases. A layout is two things, which
     cylinders in BeamNG;
   - the ground: rough zones [x, y, R, A, wavelength]. One function (ground_height) makes both
     BeamNG's terrain and the MPPI's elevation map from them (Log/78).
+
+A track file may also be a route on a level of BeamNG, driven as it is (Log/82): it names the
+level and lists points of the path; the path is the smooth curve through them (route_path), the
+ground is the level's own terrain and the obstacles are its own objects (beamng_level.py picks
+such routes).
+track_scene gives the path and the elevation map of either kind, write_scenario the folder that
+MppiCpp.exe loads.
 
 A zone is a ripple of height A [m] whose window fades to 0 at the radius R [m]:
 
@@ -28,21 +35,32 @@ import glob
 import json
 import math
 import os
+from collections import namedtuple
 
 import numpy as np
+from scipy.interpolate import CubicSpline
 
 PROJ = os.path.dirname(os.path.abspath(__file__))
 TRACK_DIR = os.path.join(PROJ, "data", "beamng_rl", "tracks")
 
 KAPPA_REF = 0.5 * 0.25 * (2.0 * math.pi / 10.0) ** 2   # the TOK paper's bump, ~0.0493 1/m
 
-# BeamNG's ground: heights at the corners of a square grid TER_RES [m] wide, cut off at
-# +-TER_ZCLAMP [m] (config.json TERRAIN). The MPPI's elevation map holds the same heights at the
-# same corners, out to MAP_MARGIN [m] beyond the path (ScenarioGenerator.ground_map, Log/78).
+# The ground the zones make in BeamNG: heights at the corners of a square grid TER_RES [m] wide,
+# cut off at +-TER_ZCLAMP [m] (config.json TERRAIN). The MPPI's elevation map holds the same
+# heights at the same corners, out to MAP_MARGIN [m] beyond the path (zone_ground, Log/78).
 with open(os.path.join(PROJ, "config.json"), encoding="utf-8") as _f:
-    _TER = json.load(_f)["TERRAIN"]
-TER_RES, TER_ZCLAMP = float(_TER["resolution"]), float(_TER["z_max"])
+    _CFG = json.load(_f)
+TER_RES, TER_ZCLAMP = (float(_CFG["TERRAIN"][k]) for k in ("resolution", "z_max"))
 MAP_MARGIN = 10.0
+
+# The car's body seen from above [m]: the rectangle the MPPI keeps off the obstacles
+_BODY = _CFG["VEHICLE_FOOTPRINT"]
+BODY_W, BODY_L = (float(_BODY[k]) * float(_BODY["safety_margin_rate"]) for k in ("width", "length"))
+
+# An elevation map in the MPPI frame: heights h [m] (rows along y, columns along x) at the corners
+# of a grid, the first corner at (x_min, y_min), res [m] apart. z0 = the height of the map's 0 in
+# the level (0 on our own ground).
+Ground = namedtuple("Ground", "h x_min y_min res z0", defaults=(0.0,))
 
 # ScenarioGenerator defaults (Log/22): obstacle count, radius [m] and edge gap to the path
 # [m]; rough-zone count, radius R [m], height A [m] and wavelength [m]; obstacle spacing [m]
@@ -87,6 +105,49 @@ def path_normals(path):
 def path_curvature(path, s):
     yaw = np.unwrap(path[:, 2])
     return np.gradient(yaw) / np.maximum(np.gradient(s), 1e-6)
+
+
+class RefPath:
+    """A reference path: its rows (x, y, yaw, v; MPPI frame), and at each of its n points the
+    arc length s and the left normal. file = the CSV it came from, if any."""
+
+    def __init__(self, rows, file=None):
+        self.rows, self.n, self.file = rows, len(rows), file
+        self.s, self.normals = path_arclength(rows), path_normals(rows)
+
+
+# The oval all generated tracks lie on (config.json REF_PATH_FILE)
+OVAL = RefPath(np.genfromtxt(os.path.join(PROJ, _CFG["REF_PATH_FILE"]), delimiter=",",
+                             skip_header=1), _CFG["REF_PATH_FILE"])
+
+
+V_REF = float(np.median(OVAL.rows[:, 3]))          # the target speed [m/s]
+
+
+def route_path(points):
+    """The smooth curve (cubic spline) through points of a level (n, 2) [m, world], in the MPPI
+    frame of a car that begins at the first of them: x along the world's -y, y along +x
+    (beamng_cars.to_world). Its rows are as dense as the oval's and ask for the oval's speed."""
+    points = np.asarray(points, dtype=float)
+    p = np.stack([points[0, 1] - points[:, 1], points[:, 0] - points[0, 0]], axis=1)
+    curve = CubicSpline(path_arclength(p), p)
+    t = np.linspace(0.0, curve.x[-1], int(round(curve.x[-1] / (OVAL.s[-1] / (OVAL.n - 1)))) + 1)
+    (x, y), (dx, dy) = curve(t).T, curve(t, 1).T
+    return RefPath(np.stack([x, y, np.arctan2(dy, dx), np.full(len(t), V_REF)], axis=1))
+
+
+def clearance(x, y, yaw, circles):
+    """Distance [m] from the car's body, a rectangle around x, y, to the nearest of the circles
+    (rows x, y, r); below 0 = they touch. As mppi_core.cu body_gap. x, y, yaw: numbers or arrays."""
+    x, y, yaw = np.broadcast_arrays(x, y, yaw)
+    circles = np.asarray(circles, dtype=float).reshape(-1, 3)
+    if not len(circles):
+        return np.full(x.shape, np.inf)[()]
+    c, s = np.cos(yaw)[..., None], np.sin(yaw)[..., None]
+    dx, dy = circles[:, 0] - x[..., None], circles[:, 1] - y[..., None]
+    ahead = np.maximum(np.abs(dx * c + dy * s) - 0.5 * BODY_L, 0.0)
+    side = np.maximum(np.abs(dy * c - dx * s) - 0.5 * BODY_W, 0.0)
+    return (np.hypot(ahead, side) - circles[:, 2]).min(axis=-1)
 
 
 def forced_escape(R, outside, vehicle_w=1.9, vehicle_l=4.5):
@@ -232,35 +293,6 @@ class ScenarioGenerator:
             worst = max(worst, float(kappa_field(pts[:, 0], pts[:, 1], zones, order=1).max()))
         return worst <= BESIDE_SLOPE
 
-    def ground_map(self, zones):
-        """The elevation map for the MPPI (Log/78): the ground's heights at the corners of
-        BeamNG's terrain, which lie at multiples of TER_RES in the MPPI frame too (the slots are
-        whole metres). Returns (heights (rows, cols), x_min, y_min)."""
-        lo = np.floor((self.path[:, :2].min(axis=0) - MAP_MARGIN) / TER_RES).astype(int)
-        hi = np.ceil((self.path[:, :2].max(axis=0) + MAP_MARGIN) / TER_RES).astype(int)
-        gx, gy = np.meshgrid(TER_RES * np.arange(lo[0], hi[0] + 1),
-                             TER_RES * np.arange(lo[1], hi[1] + 1))
-        h = np.clip(ground_height(gx, gy, zones), -TER_ZCLAMP, TER_ZCLAMP)
-        return h, float(lo[0] * TER_RES), float(lo[1] * TER_RES)
-
-    def write(self, scenario, out_dir, ref_path_file=None):
-        """Writes scenario.json (the obstacles) and elevation.csv (the elevation map) for the
-        C++ controller (main.cpp LoadScenario); returns the dir."""
-        os.makedirs(out_dir, exist_ok=True)
-        heights, x_min, y_min = self.ground_map(scenario["roughness"])
-        elev_file = os.path.join(out_dir, "elevation.csv")
-        np.savetxt(elev_file, heights, fmt="%.5f", delimiter=",")
-        meta = {"obstacles": scenario["obstacles"], "roughness_zones": scenario["roughness"],
-                "elevation_file": elev_file.replace("\\", "/"),
-                "elevation_grid": {"res": TER_RES, "x_min": x_min, "y_min": y_min}}
-        if ref_path_file:
-            meta["ref_path_file"] = ref_path_file
-        if "mppi_seed" in scenario:
-            meta["mppi_seed"] = int(scenario["mppi_seed"])
-        with open(os.path.join(out_dir, "scenario.json"), "w") as f:
-            json.dump(meta, f, indent=1)
-        return out_dir
-
 
 # --- the ground -----------------------------------------------------------------------------
 def _window(d, R):
@@ -272,8 +304,8 @@ def _window(d, R):
 def ground_height(x, y, zones):
     """The ground's height [m] at points x, y: the windowed sum of the zones' ripples, up and down
     from the flat ground at 0. BeamNG's terrain (the bridge's and the RL environment's) and the
-    MPPI's elevation map are all made here. The obstacles are not in it: they are cylinders in
-    BeamNG and a list of circles in the MPPI (CBF)."""
+    MPPI's elevation map of our own tracks are all made here. The obstacles are not in it: they are
+    cylinders in BeamNG and a list of circles in the MPPI (CBF)."""
     x, y = np.broadcast_arrays(np.asarray(x, dtype=float), np.asarray(y, dtype=float))
     z = np.zeros(x.shape)
     for (cx, cy, R, amp, wl) in zones:
@@ -282,16 +314,34 @@ def ground_height(x, y, zones):
     return z
 
 
+def zone_ground(path, zones):
+    """The elevation map of the zones' ground around a path (Log/78): its heights at the corners of
+    BeamNG's terrain, which lie at multiples of TER_RES in the MPPI frame too (the slots are whole
+    metres)."""
+    lo = np.floor((path.rows[:, :2].min(axis=0) - MAP_MARGIN) / TER_RES).astype(int)
+    hi = np.ceil((path.rows[:, :2].max(axis=0) + MAP_MARGIN) / TER_RES).astype(int)
+    gx, gy = np.meshgrid(TER_RES * np.arange(lo[0], hi[0] + 1),
+                         TER_RES * np.arange(lo[1], hi[1] + 1))
+    h = np.clip(ground_height(gx, gy, zones), -TER_ZCLAMP, TER_ZCLAMP)
+    return Ground(h, float(lo[0] * TER_RES), float(lo[1] * TER_RES), TER_RES)
+
+
 def height_at(ground, x, y):
-    """Heights [m] at points x, y of an elevation map (ground = ground_map's return value):
-    between its corners, as the MPPI reads it (mppi_core.cu ground_height); beyond it, its edge."""
-    h, x_min, y_min = ground
-    u = np.clip((np.asarray(x, dtype=float) - x_min) / TER_RES, 0.0, h.shape[1] - 1.001)
-    w = np.clip((np.asarray(y, dtype=float) - y_min) / TER_RES, 0.0, h.shape[0] - 1.001)
+    """Heights [m] at points x, y of an elevation map: between its corners, as the MPPI reads it
+    (mppi_core.cu ground_height); beyond it, its edge."""
+    h, x_min, y_min, res = ground[:4]
+    u = np.clip((np.asarray(x, dtype=float) - x_min) / res, 0.0, h.shape[1] - 1.001)
+    w = np.clip((np.asarray(y, dtype=float) - y_min) / res, 0.0, h.shape[0] - 1.001)
     c, r = u.astype(int), w.astype(int)
     a, b = u - c, w - r
     return ((1.0 - b) * ((1.0 - a) * h[r, c] + a * h[r, c + 1])
             + b * ((1.0 - a) * h[r + 1, c] + a * h[r + 1, c + 1]))
+
+
+def highest_near_start(ground, r=3.0):
+    """World height [m] of the highest ground within r of MPPI (0, 0), a corner of the map."""
+    i, j, n = (int(round(v / ground.res)) for v in (-ground.y_min, -ground.x_min, r))
+    return ground.z0 + float(ground.h[i - n:i + n + 1, j - n:j + n + 1].max())
 
 
 def kappa_field(x, y, zones, order=2):
@@ -315,7 +365,38 @@ def roughness_value(x, y, zones):
     return kappa_field(x, y, zones) / KAPPA_REF
 
 
-# --- track files ---------------------------------------------------------------------------
+# --- tracks ---------------------------------------------------------------------------------
+def track_scene(track):
+    """(path, elevation map) of a track: a route on a level of BeamNG, if it names one, else the
+    oval on the ground its zones make."""
+    if "level" in track:
+        from beamng_level import get_level
+        path = route_path(track["path"])
+        return path, get_level(track["level"]).ground_map(path, track["path"][0])
+    return OVAL, zone_ground(OVAL, track["roughness"])
+
+
+def write_scenario(out_dir, path, ground, obstacles, mppi_seed=None):
+    """The folder MppiCpp.exe loads (main.cpp LoadScenario): scenario.json with the obstacles,
+    elevation.csv and, for a path that is in no file yet, path.csv. Returns out_dir."""
+    os.makedirs(out_dir, exist_ok=True)
+    elev_file, path_file = os.path.join(out_dir, "elevation.csv"), path.file
+    np.savetxt(elev_file, ground.h, fmt="%.5f", delimiter=",")
+    if path_file is None:
+        path_file = os.path.join(out_dir, "path.csv")
+        np.savetxt(path_file, path.rows, fmt="%.8g", delimiter=",", header="x,y,yaw,ref_v",
+                   comments="")
+    meta = {"obstacles": [[float(v) for v in o] for o in obstacles],
+            "elevation_file": elev_file.replace("\\", "/"),
+            "elevation_grid": {"res": ground.res, "x_min": ground.x_min, "y_min": ground.y_min},
+            "ref_path_file": path_file.replace("\\", "/")}
+    if mppi_seed is not None:
+        meta["mppi_seed"] = int(mppi_seed)
+    with open(os.path.join(out_dir, "scenario.json"), "w") as f:
+        json.dump(meta, f, indent=1)
+    return out_dir
+
+
 def seed_layout(gen, seed):
     """The generator's layout for a seed, drawn as the BeamNG env did it (Log/42-50): the
     scenario first, then the MPPI's noise seed, from one rng."""
@@ -338,7 +419,8 @@ def track_path(track):
 
 def load_track(track):
     """The track file (see track_path) as a dict: name, obstacles [[x, y, r]], roughness
-    [[x, y, R, A, wavelength]], mppi_seed (the MPPI's sampling-noise seed), file."""
+    [[x, y, R, A, wavelength]] or level and path [[x, y]], mppi_seed (the MPPI's sampling-noise
+    seed), file."""
     path = track_path(track)
     if not os.path.exists(path):
         raise FileNotFoundError(f"no track file {path}; write one from a layout seed with "
@@ -346,13 +428,17 @@ def load_track(track):
     with open(path, encoding="utf-8") as f:
         t = json.load(f)
     t.setdefault("name", os.path.splitext(os.path.basename(path))[0])
+    t.setdefault("roughness", [])
     t["file"] = path
     return t
 
 
 def load_tracks(track):
     """Like load_track, but the argument may also be a folder: then every track file in it,
-    sorted by name (data/beamng_rl/tracks/train, .../test; Log/57). Always a list."""
+    sorted by name (data/beamng_rl/tracks/train, .../test; Log/57); or a list of files and
+    folders. Always a list."""
+    if isinstance(track, (list, tuple)):
+        return [t for part in track for t in load_tracks(part)]
     folder = str(track) if os.path.isabs(str(track)) else os.path.join(PROJ, str(track))
     if os.path.isdir(folder):
         files = sorted(f for f in os.listdir(folder) if f.endswith(".json"))
@@ -363,10 +449,10 @@ def load_tracks(track):
 
 
 def write_track(path, track):
-    """A track dict as JSON, one obstacle or zone per line."""
+    """A track dict as JSON, one obstacle, zone or point per line."""
     rows = []
     for k, v in track.items():
-        if k in ("obstacles", "roughness") and v:
+        if k in ("obstacles", "roughness", "path") and v:
             items = ",\n".join("    " + json.dumps(x) for x in v)
             rows.append(f"  {json.dumps(k)}: [\n{items}\n  ]")
         else:
@@ -392,10 +478,7 @@ def main():
         seeds, folder = list(range(a, b)), args.out or TRACK_DIR
     else:
         seeds, folder = [int(args.seed)], None
-    with open(os.path.join(PROJ, "config.json")) as f:
-        cfg = json.load(f)
-    path = np.genfromtxt(os.path.join(PROJ, cfg["REF_PATH_FILE"]), delimiter=",", skip_header=1)
-    gen = ScenarioGenerator(path, **PROFILES[args.profile])
+    gen = ScenarioGenerator(OVAL.rows, **PROFILES[args.profile])
     command = f"python rl_scenarios.py --seed {args.seed} --profile {args.profile}" + (
         f" --out {args.out}" if args.out else "")
     for seed in seeds:
@@ -410,7 +493,7 @@ def main():
             "about": (f"Layout seed {seed} of rl_scenarios.ScenarioGenerator, profile "
                       f"{args.profile}: {len(scn['obstacles'])} obstacles [x, y, r], "
                       f"{len(scn['roughness'])} rough zones [x, y, R, A, wavelength] on the oval "
-                      f"({cfg['REF_PATH_FILE']}); mppi_seed = the MPPI's sampling-noise seed. "
+                      f"({OVAL.file}); mppi_seed = the MPPI's sampling-noise seed. "
                       f"Written by: {command}"),
             "seed": seed, "profile": args.profile, "mppi_seed": scn["mppi_seed"],
             "obstacles": scn["obstacles"], "roughness": scn["roughness"]})

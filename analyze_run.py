@@ -78,30 +78,18 @@ if corner.any() and straight.any():
           + ("  <- SATURATING" if sat > 5 else ""))
 
 # ---- obstacle clearance (min_dist above is path deviation, not this) ----
-# Body box centred on the logged MPPI pose, as the MPPI models the car. "exact" is the
-# rectangle-to-circle distance; "9-point" is what the MPPI's CBF and collision check see
-# (corners, side midpoints, nose/tail centres, centre), blind between points 2.25 m apart.
+# From the car's body, a rectangle around the logged MPPI pose, to each obstacle's edge, as the
+# MPPI's barrier and collision check see it (rl_scenarios.clearance).
 scn_file = os.path.join(os.path.dirname(LOG_FILE), "scenario.json")
 if os.path.exists(scn_file):
+    from rl_scenarios import clearance
     with open(scn_file) as f:
         obstacles = np.array(json.load(f).get("obstacles", []), dtype=float).reshape(-1, 3)
-    fp = CFG["VEHICLE_FOOTPRINT"]
-    L, W = fp["length"], fp["width"]
-    c, s = np.cos(np.radians(yaw)), np.sin(np.radians(yaw))
-    kx = 0.5 * L * np.array([-1, -1, -1, 0, 0, 0, 1, 1, 1])
-    ky = 0.5 * W * np.array([-1, 0, 1, 1, -1, 0, 1, 0, -1])
-    print("\nObstacle clearance (body box vs obstacle surface; < 0 = overlap):")
-    for k, (ox, oy, r) in enumerate(obstacles):
-        u = c * (ox - mx) + s * (oy - my)          # obstacle centre in the body frame
-        w = -s * (ox - mx) + c * (oy - my)
-        ex, ey = np.maximum(np.abs(u) - L / 2, 0), np.maximum(np.abs(w) - W / 2, 0)
-        inside = (ex == 0) & (ey == 0)
-        exact = np.where(inside, -np.minimum(L / 2 - np.abs(u), W / 2 - np.abs(w)),
-                         np.hypot(ex, ey)) - r
-        nine = (np.hypot(u[:, None] - kx, w[:, None] - ky) - r).min(axis=1)
-        i = int(np.argmin(exact))
-        print(f"  obstacle {k} ({ox:6.2f}, {oy:6.2f}, r {r:.2f}): exact {exact[i]:+.3f} m at t {t[i]:5.1f} s"
-              f" | 9-point min {nine.min():+.3f} m")
+    print("\nObstacle clearance (body vs obstacle edge; < 0 = overlap):")
+    for k, o in enumerate(obstacles):
+        d = clearance(mx, my, np.radians(yaw), [o])
+        i = int(np.argmin(d))
+        print(f"  obstacle {k} ({o[0]:6.2f}, {o[1]:6.2f}, r {o[2]:.2f}): {d[i]:+.3f} m at t {t[i]:5.1f} s")
 
 # correlation hints
 if n > 10:
