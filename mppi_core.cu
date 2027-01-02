@@ -2,6 +2,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <vector>
 
 #include "ground_model.h"
 
@@ -21,6 +22,12 @@ static int mppi_block_size() {
 
 struct Obstacle {
     float x, y, r;
+};
+
+// An obstacle where the path has it (place_on_path): how far along the path its middle is, how
+// far beside the path (left +), and its radius [m].
+struct PathObstacle {
+    float s, d, r;
 };
 
 __device__ float normalize_angle_diff(float diff) {
@@ -119,11 +126,11 @@ __device__ float underbody_gap(float x, float y, float c, float s, const BodyPos
     return gap;
 }
 
-// Ground the car cannot cross: it would dig in, stall on the climb, or slide off sideways.
+// Ground the car cannot cross: its underside would dig in deeper than it takes. How steep the
+// ground is forbids nothing, the slope's weight only makes it dear (Log/96).
 __device__ bool impassable(float x, float y, float c, float s, const BodyPose& p,
                            const GroundModel& g) {
-    return p.pitch > g.car.max_climb || fabsf(p.roll) > g.car.max_roll
-        || underbody_gap(x, y, c, s, p, g) < -g.car.max_scrape;
+    return underbody_gap(x, y, c, s, p, g) < -g.car.max_scrape;
 }
 
 // Distance [m] from the car's body, a rectangle vl x vw around x, y, to an obstacle's edge; below
@@ -158,6 +165,34 @@ __device__ float compute_cbf_cost(
     }
 
     return total_barrier_cost;
+}
+
+// The barrier's other part, the car's direction (Log/98). In front of an obstacle in the middle of
+// the path, turning hardly changes the distance compute_cbf_cost looks at, only braking does, so
+// the car stopped there. This part asks whether the car would hit the obstacle if it went on the
+// way it is heading. It is the barrier function of the collision cone (C3BF, Thontepu et al.,
+// arXiv 2209.11524):
+//     h = sqrt(p^2 - R^2) - ahead   [m]
+// p = the distance to the obstacle's middle, ahead = its part along the car's heading, R = the
+// obstacle's radius + half the car's width + clearance. h < 0: the car would pass closer than R.
+// The cost per step is weight * max(-h, 0), the violated CBF condition as Shield-MPPI puts it into
+// the cost (Yin et al., RA-L 2023, eq. 17 with alpha = 0): every bit of turning away lowers it.
+// All of it along the path: s, d = the car's place on it (d: left +), dyaw = its heading against
+// the path's. In a bend, an obstacle that the road turns away from then does not count.
+__device__ float compute_direction_cost(
+    float s, float d, float dyaw,
+    const PathObstacle* obstacles, int num_obs, float vw,
+    float clearance, float weight, float range)
+    {
+    float c = cosf(dyaw), q = sinf(dyaw), sum = 0.0f;
+    for (int i = 0; i < num_obs; ++i) {
+        float ds = obstacles[i].s - s, dd = obstacles[i].d - d;
+        float R = obstacles[i].r + 0.5f * vw + clearance;
+        float p2 = ds * ds + dd * dd, ahead = ds * c + dd * q;
+        if (ahead <= 0.0f || p2 > range * range) continue;
+        sum += fmaxf(ahead - sqrtf(fmaxf(p2 - R * R, 0.0f)), 0.0f);
+    }
+    return weight * sum;
 }
 
 __device__ bool check_collision_gpu(
@@ -229,6 +264,8 @@ __global__ void mppi_rollout_kernel(
     float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w, float vehicle_l,
     float influence_radius, float cbf_weight, float decay_rate,
+    const PathObstacle* on_path, int num_on_path, const float* path_s,
+    float direction_weight, float direction_range,
     const GroundModel ground
 ) {
 
@@ -320,9 +357,16 @@ __global__ void mppi_rollout_kernel(
                         w_yaw*(yaw_diff)*(yaw_diff) +
                         w_v*(v-rv)*(v-rv);
 
-        // control barrier function (obstacles: HARD - collision / barrier)
+        // control barrier function (obstacles: HARD - collision / barrier): the distance ...
         stage_cost += compute_cbf_cost(x, y, yaw, obstacles, num_obs, vehicle_w, vehicle_l,
                                        influence_radius, cbf_weight, decay_rate);
+        // ... and the direction: does the car head for an obstacle?
+        if (num_on_path > 0) {
+            float beside = (y - ry) * cosf(ryaw) - (x - rx) * sinf(ryaw);
+            stage_cost += compute_direction_cost(path_s[local_waypoint_idx], beside, yaw_diff,
+                                                 on_path, num_on_path, vehicle_w,
+                                                 influence_radius, direction_weight, direction_range);
+        }
 
         // The ground from the elevation map (Log/78): the car's four wheels stand on it.
         if (on_map) {
@@ -341,7 +385,7 @@ __global__ void mppi_rollout_kernel(
             gz_vy = vy;
             gz_vz = vz;
             stage_cost += ground.w_vibration * a_z * a_z;
-            // The car's own limits: a rollout beyond them is dropped, like one that hits an
+            // The underside digs into the ground: the rollout is dropped, like one that hits an
             // obstacle.
             if (impassable(x, y, c, s, body, ground)) {
                 stage_cost += ground.impassable_cost;
@@ -382,6 +426,34 @@ __global__ void mppi_rollout_kernel(
 
 
 
+// The obstacles on the stretch of path ahead, each at its nearest path point there, for
+// compute_direction_cost. path_s[i] = the path's length up to its point i. The stretch: the next
+// 300 path points (30-47 m), far beyond the horizon. An obstacle whose nearest point is the
+// stretch's first one is beside the car or behind it, one at the last point further on: neither
+// counts.
+static std::vector<PathObstacle> place_on_path(
+    const Obstacle* obstacles, int num_obs,
+    const float* path, int path_size, const float* path_s, int prev_idx)
+{
+    const int first = prev_idx > 0 ? prev_idx : 0;
+    const int last = (first + 300 < path_size ? first + 300 : path_size) - 1;
+    std::vector<PathObstacle> out;
+    for (int i = 0; i < num_obs; ++i) {
+        const Obstacle& o = obstacles[i];
+        int nearest = first;
+        float min_d = 1e30f;
+        for (int j = first; j <= last; ++j) {
+            float dx = o.x - path[j * 4 + 0], dy = o.y - path[j * 4 + 1], d = dx * dx + dy * dy;
+            if (d < min_d) { min_d = d; nearest = j; }
+        }
+        if (nearest == first || nearest == last) continue;
+        const float* p = path + nearest * 4;
+        out.push_back({path_s[nearest], (o.y - p[1]) * cosf(p[2]) - (o.x - p[0]) * sinf(p[2]), o.r});
+    }
+    return out;
+}
+
+
 extern "C" void launch_mppi_gpu(
     const float* h_initial_state,
     const float* h_u_prev,
@@ -400,6 +472,7 @@ extern "C" void launch_mppi_gpu(
     float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
+    float direction_weight_param, float direction_range_param,
     const GroundModel* h_ground
 ) {
     float *d_state, *d_u, *d_noise, *d_path, *d_costs;
@@ -417,6 +490,22 @@ extern "C" void launch_mppi_gpu(
     cudaMemcpy(d_noise, h_noise, K * T * 2 * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_path, h_ref_path, path_size * 4 * sizeof(float), cudaMemcpyHostToDevice);
     cudaMemcpy(d_obs, h_obstacles, num_obs * sizeof(Obstacle), cudaMemcpyHostToDevice);
+
+    // The obstacles along the path, for the barrier's direction part
+    std::vector<float> h_path_s(path_size, 0.0f);
+    for (int i = 1; i < path_size; ++i) {
+        const float* p = h_ref_path + i * 4;
+        h_path_s[i] = h_path_s[i - 1] + hypotf(p[0] - p[-4], p[1] - p[-3]);
+    }
+    const std::vector<PathObstacle> h_on_path =
+        place_on_path(h_obstacles, num_obs, h_ref_path, path_size, h_path_s.data(), prev_idx);
+    const int num_on_path = (int)h_on_path.size();
+    float *d_path_s = nullptr;
+    PathObstacle *d_on_path = nullptr;                      // stays so if there is none ahead
+    cudaMalloc(&d_path_s, path_size * sizeof(float));
+    cudaMalloc(&d_on_path, num_on_path * sizeof(PathObstacle));
+    cudaMemcpy(d_path_s, h_path_s.data(), path_size * sizeof(float), cudaMemcpyHostToDevice);
+    cudaMemcpy(d_on_path, h_on_path.data(), num_on_path * sizeof(PathObstacle), cudaMemcpyHostToDevice);
 
     // Elevation map: optional; without it, or with all of its costs 0, the ground is flat.
     GroundModel ground = *h_ground;
@@ -445,6 +534,7 @@ extern "C" void launch_mppi_gpu(
         max_steer, max_accel, wheelbase, ref_point_lr,
         final_w, final_l,
         influence_radius_param, cbf_weight_param, decay_rate_param,
+        d_on_path, num_on_path, d_path_s, direction_weight_param, direction_range_param,
         ground
     );
 
@@ -455,5 +545,6 @@ extern "C" void launch_mppi_gpu(
 
     cudaFree(d_state); cudaFree(d_u); cudaFree(d_noise);
     cudaFree(d_path); cudaFree(d_costs); cudaFree(d_obs);
+    cudaFree(d_path_s); cudaFree(d_on_path);
     if (d_height) cudaFree(d_height);
 }

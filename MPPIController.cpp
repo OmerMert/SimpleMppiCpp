@@ -1,4 +1,5 @@
 #include "MPPIController.h"
+#include <algorithm>
 #include <iostream>
 #include <cmath>
 #include <limits>
@@ -26,12 +27,14 @@ MPPIController::MPPIController(
     const Matrix2d& sigma, const Vector4d& stage_cost_weight,
     const Vector4d& terminal_cost_weight,
     const std::vector<Obstacle>& obstacles_param,
-    const float influence_radius, const float cbf_weight, const float decay_rate)
+    const float influence_radius, const float cbf_weight, const float decay_rate,
+    const float direction_weight, const float direction_range)
     : dt(delta_t), L(wheel_base), max_steer(max_steer_abs), max_accel(max_accel_abs),
       ref_path(ref_path), T(horizon_step_T), K(number_of_samples_K),
       param_exploration(param_exploration), param_lambda(param_lambda), param_alpha(param_alpha),
       Sigma(sigma), stage_cost_weight(stage_cost_weight), terminal_cost_weight(terminal_cost_weight), obstacles(obstacles_param),
-      influence_radius(influence_radius), cbf_weight(cbf_weight), decay_rate(decay_rate)
+      influence_radius(influence_radius), cbf_weight(cbf_weight), decay_rate(decay_rate),
+      direction_weight(direction_weight), direction_range(direction_range)
 {
     param_gamma = param_lambda * (1.0 - param_alpha);
     u_prev = MatrixXd::Zero(T, dim_u);
@@ -129,6 +132,7 @@ std::tuple<Control, MatrixXd> MPPIController::calc_control_input(const State& ob
         (float)max_steer, (float)max_accel, (float)L, (float)ref_point_lr,
         (float)vehicle_width, (float)vehicle_length, (float)safety_margin_rate,
         influence_radius, cbf_weight, decay_rate,
+        direction_weight, direction_range,
         &ground
     );
 
@@ -268,7 +272,7 @@ MatrixXd MPPIController::_calc_epsilon() {
     for (int i = 0; i < total_samples; ++i) {
         epsilon.row(i) = (cholesky_L * std_normal_noise.row(i).transpose()).transpose();
     }
-    
+
     return epsilon;
 }
 

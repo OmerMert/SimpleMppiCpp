@@ -30,10 +30,12 @@ Matrix2d sigma;
 Vector4d stage_cost_weight;
 Vector4d terminal_cost_weight;
 
-// CBF (obstacle) parameters
+// CBF (obstacle) parameters: the barrier's distance part, then its direction part (Log/98)
 float influence_radius;
 float cbf_weight;
 float decay_rate;
+float direction_weight;
+float direction_range;
 
 // Vehicle body box for the collision check and the CBF (config VEHICLE_FOOTPRINT).
 double vehicle_width;
@@ -96,6 +98,8 @@ void ReadConfig() {
     influence_radius = cfg["CBF_PARAMETERS"]["influence_radius"];
     cbf_weight       = cfg["CBF_PARAMETERS"]["cbf_weight"];
     decay_rate       = cfg["CBF_PARAMETERS"]["decay_rate"];
+    direction_weight = cfg["CBF_PARAMETERS"]["direction_weight"];
+    direction_range  = cfg["CBF_PARAMETERS"]["direction_range"];
 
     // Vehicle footprint
     {
@@ -110,14 +114,11 @@ void ReadConfig() {
     // The car on the elevation map
     {
         const auto& c = cfg["CAR_ON_GROUND"];
-        const auto slope = [](double degrees) { return (float)std::tan(degrees * 3.14159265358979 / 180.0); };
         CarOnGround& car = car_on_ground;
         car.axle_front = c["axles"][0];
         car.axle_rear  = c["axles"][1];
         car.half_track = 0.5f * (float)c["track"];
         car.max_scrape = c["max_scrape"];
-        car.max_climb  = slope(c["max_climb_deg"]);
-        car.max_roll   = slope(c["max_roll_deg"]);
         car.gz_x       = c["reported_point"][0];
         car.gz_y       = c["reported_point"][1];
         car.gz_rate    = c["gz_filter_rate"];
@@ -254,7 +255,7 @@ bool LoadScenario(const std::string& dir, MPPIController& mppi, std::string& err
 
 // ==========================================================================
 // Control loop, shared by the BeamNG bridge and the RL environment:
-//   1) receive the vehicle state (from the RL environment with the six cost weights)
+//   1) receive the vehicle state (from the RL environment with the five cost weights)
 //   2) compute the optimal control with MPPI
 //   3) send the control back
 // No vehicle dynamics are simulated here; the plant is BeamNG or the Python environment.
@@ -323,10 +324,9 @@ void SimulateBeamNG(MPPIController& mppi, SOCKET serverSocket, SOCKADDR_IN destA
             std::cout << "[BeamNG] Bridge sent stop signal (valid=0). Exiting." << std::endl;
             break;
         }
-        if (in.has_weights) {        // PPO's six weights, in the packet's order (UDP.h)
-            mppi.set_cbf_weight(in.w[0]);
-            mppi.set_ground_costs(in.w[1], in.w[2], impassable_ground_cost);
-            const Vector4d w_track(in.w[3], in.w[3], in.w[4], in.w[5]);
+        if (in.has_weights) {        // PPO's five weights, in the packet's order (UDP.h)
+            mppi.set_ground_costs(in.w[0], in.w[1], impassable_ground_cost);
+            const Vector4d w_track(in.w[2], in.w[2], in.w[3], in.w[4]);
             mppi.set_tracking_weights(w_track, w_track);      // terminal = stage (user's choice)
         }
 
@@ -437,7 +437,8 @@ int main(int argc, char* argv[]) {
         ref_path, horizon_step_T, number_of_samples_K,
         param_exploration, param_lambda, param_alpha,
         sigma, stage_cost_weight, terminal_cost_weight,
-        {}, influence_radius, cbf_weight, decay_rate     // {}: a scenario brings the obstacles
+        {}, influence_radius, cbf_weight, decay_rate,    // {}: a scenario brings the obstacles
+        direction_weight, direction_range
     );
     mppi.set_vehicle_footprint(vehicle_width, vehicle_length, vehicle_safety_margin);
     mppi.set_ref_point_lr(ref_point_lr);
@@ -463,7 +464,10 @@ int main(int argc, char* argv[]) {
     std::cout << "[CONFIG] car on the elevation map: axles " << car_on_ground.axle_front << " / "
               << car_on_ground.axle_rear << " m, " << car_on_ground.n_under
               << " underbody points; per step " << vibration_weight << " x a_z^2, "
-              << slope_weight << " x slope^2, " << impassable_ground_cost << " beyond the car's limits" << std::endl;
+              << slope_weight << " x slope^2, " << impassable_ground_cost << " where its underside digs in" << std::endl;
+    std::cout << "[CONFIG] obstacles: " << cbf_weight << " x exp(-" << decay_rate << " h) within "
+              << influence_radius << " m, " << direction_weight << " per m of heading for one within "
+              << direction_range << " m" << std::endl;
 
     SimulateBeamNG(mppi, serverSocket, destAddr, server);
 

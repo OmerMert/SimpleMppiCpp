@@ -41,6 +41,7 @@ extern "C" void launch_mppi_gpu(
         float max_steer, float max_accel, float wheelbase, float ref_point_lr,
     float vehicle_w_param, float vehicle_l_param, float safety_margin,
     float influence_radius_param, float cbf_weight_param, float decay_rate_param,
+    float direction_weight_param, float direction_range_param,
     const GroundModel* h_ground
 );
 
@@ -63,7 +64,9 @@ public:
         const std::vector<Obstacle>& obstacles,
         const float influence_radius,
         const float cbf_weight,
-        const float decay_rate
+        const float decay_rate,
+        const float direction_weight,
+        const float direction_range
     );
 
     std::tuple<Control, MatrixXd> calc_control_input(const State& observed_x);
@@ -85,16 +88,12 @@ public:
     void set_elevation(const std::vector<float>& height, int rows, int cols,
                        float resolution, float x_min, float y_min);
 
-    // The car on that ground: its wheels, underside, limits and accelerometer.
+    // The car on that ground: its wheels, underside and accelerometer.
     void set_car_on_ground(const CarOnGround& car) { ground.car = car; }
 
     // Costs per step: vibration_weight * a_z^2, slope_weight * (pitch^2 + roll^2) (Log/92), and
-    // impassable_cost beyond the car's limits.
+    // impassable_cost where the car's underside digs in.
     void set_ground_costs(double vibration_weight, double slope_weight, double impassable_cost);
-
-    // Weight of the obstacles' barrier (CBF), chosen at run time (RL, Log/79); config.json's
-    // cbf_weight until the first call. A collision costs 1e9 whatever the weight is.
-    void set_cbf_weight(double w) { cbf_weight = w > 0.0 ? (float)w : 0.0f; }
 
     // Tracking weights [x, y, yaw, v] chosen at run time (RL, Log/60); config.json's
     // stage_cost_weight and terminal_cost_weight until the first call.
@@ -141,10 +140,12 @@ private:
     double max_steer;
     double max_accel;
 
-    // CBF parameters
+    // CBF parameters: the barrier's distance part, then its direction part (mppi_core.cu)
     float influence_radius;
     float cbf_weight;
     float decay_rate;
+    float direction_weight;
+    float direction_range;
 
     // Elevation map and the car's shape on it (Log/78)
     std::vector<float> elevation_data;

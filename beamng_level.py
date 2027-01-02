@@ -44,7 +44,10 @@ BNG_USER = r"D:\BeamNg"
 with open(os.path.join(PROJ, "config.json"), encoding="utf-8") as _f:
     _CFG = json.load(_f)
 _CAR = _CFG["CAR_ON_GROUND"]
-MAX_CLIMB, MAX_ROLL = (math.tan(math.radians(_CAR[k])) for k in ("max_climb_deg", "max_roll_deg"))
+# How steep the lane of a route may be, uphill and to the side [m/m]: what the car drove in BeamNG
+# (Log/78: it climbed 16 degrees and held on a side slope of 25). A rule for picking routes only:
+# the MPPI has no such limit, it pays for the slope (Log/96).
+MAX_CLIMB, MAX_ROLL = math.tan(math.radians(16)), math.tan(math.radians(25))
 # What stands higher above the ground than this [m] is an obstacle. Measured on hard rocks in BeamNG
 # (Log/85): the car passed over 10 cm without trouble, but a rock of 15 cm at the foot of a descent
 # caught its front bumper and stopped it. What stays above CAR_TOP [m] is none (branches, roofs).
@@ -531,8 +534,8 @@ def to_mppi(start, x, y):
 
 def ground_under_car(ground, x, y, yaw):
     """The car standing with its four wheels on an elevation map, as in every rollout
-    (mppi_core.cu body_on_ground, impassable): pitch and roll [m/m], and whether the place is
-    beyond the car's own limits. x, y, yaw: arrays."""
+    (mppi_core.cu body_on_ground, impassable): pitch and roll [m/m], and whether its underside
+    digs into the ground. x, y, yaw: arrays."""
     x, y, yaw = np.broadcast_arrays(x, y, yaw)
     c, s = np.cos(yaw), np.sin(yaw)
 
@@ -544,21 +547,22 @@ def ground_under_car(ground, x, y, yaw):
     roll = 0.5 * (fl + rl - fr - rr) / (2.0 * half)
     z = 0.5 * (rl + rr) - pitch * rear
     gap = np.min([z + pitch * a + roll * b + h - at(a, b) for a, b, h in _CAR["underbody"]], axis=0)
-    return {"pitch": pitch, "roll": roll,
-            "impassable": (pitch > MAX_CLIMB) | (np.abs(roll) > MAX_ROLL) | (gap < -_CAR["max_scrape"])}
+    return {"pitch": pitch, "roll": roll, "impassable": gap < -_CAR["max_scrape"]}
 
 
 def lane_width_needed(ground, path, circles):
     """How far from the path [m] the car has to go to get from the start to the goal: the smallest
     of 0, 0.5 .. LANE + 0.5 that leaves it a way (more than LANE: none). The car's middle on a grid
-    of places along and beside the path, heading as the path; closed where the car's own limits do
-    not hold (as mppi_core.cu impassable) or its body touches an obstacle; it moves sideways 0.25 m
-    per metre. A rule for picking routes only: the car is never told about it."""
+    of places along and beside the path, heading as the path; closed where its underside digs
+    in, where it is too steep (MAX_CLIMB, MAX_ROLL) or its body touches an obstacle; it moves
+    sideways 0.25 m per metre. A rule for picking routes only: the car is never told about it."""
     d = np.arange(-LANE, LANE + 0.01, 0.25)
     k = np.searchsorted(path.s, np.arange(0.0, path.s[-1], 0.5))
     x, y = (path.rows[k, a, None] + d * path.normals[k, a, None] for a in (0, 1))
     yaw = path.rows[k, 2, None]
-    closed = ground_under_car(ground, x, y, yaw)["impassable"] | (clearance(x, y, yaw, circles) < 0.0)
+    stands = ground_under_car(ground, x, y, yaw)
+    closed = (stands["impassable"] | (stands["pitch"] > MAX_CLIMB) | (np.abs(stands["roll"]) > MAX_ROLL)
+              | (clearance(x, y, yaw, circles) < 0.0))
     for half in np.arange(0.0, LANE + 0.01, 0.5):
         inside = np.abs(d) <= half + 0.01
         at = inside & (np.abs(d) < 0.01) & ~closed[0]

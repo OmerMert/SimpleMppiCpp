@@ -32,6 +32,7 @@ import beamngpy
 import numpy as np
 from beamngpy import BeamNGpy, Scenario, Vehicle, ProceduralCube
 
+from beamng_cars import keep_fine_timer
 from beamng_frame import cylinder, middle_state, reported_node
 from beamng_pedal import Pedal, send_controls
 from make_beamng_scenario import build as build_scenario
@@ -272,6 +273,10 @@ def main():
         # --- BeamNG ---
         bng = BeamNGpy("localhost", 25252, home=BNG_HOME, user=BNG_USER)
         bng.open()
+        keep_fine_timer()
+        # The window's main menu pauses the sim when it appears. If that happens during the
+        # scenario's start, the car does not move until someone closes it (Log/77, Log/97).
+        time.sleep(8)
         print("[Bridge] BeamNG.tech connected")
 
         scenario = Scenario("tech_ground", "mppi_run")

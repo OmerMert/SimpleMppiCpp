@@ -25,8 +25,14 @@ PROJ = os.path.dirname(os.path.abspath(__file__))
 CASES = {
     # Obstacle right on the path, in the middle of the first straight: the car has to
     # move ~1.95 m sideways (r + half the body width), left or right - two equal ways out.
-    # Log/30: a COST-design stall - under the MPPI's own cost stopping is cheaper than passing.
+    # It stopped here (Log/30-34) until the barrier looked at the car's direction too (Log/98).
     "A_centre": {"obstacles": [[10.0, 0.0, 1.0]], "roughness": []},
+    # More obstacles that block the path (Log/35, Log/95). Top straight runs from x = +15
+    # to -15 at y = 30 heading -x, so its left side is y < 30 (the inside of the oval).
+    "A_offset": {"obstacles": [[10.0, 0.5, 1.0]], "roughness": []},     # 0.5 m left: pass right
+    "A_bend": {"obstacles": [[30.0, 15.0, 1.0]], "roughness": []},      # apex of the first bend
+    "A_double": {"obstacles": [[6.0, 30.0, 1.0], [-6.0, 30.0, 1.0]], "roughness": []},  # same side
+    "A_zigzag": {"obstacles": [[6.0, 30.5, 1.0], [-6.0, 29.5, 1.0]], "roughness": []},  # opposite
     # The documented stall of Log/24: RL test seed 2024 exactly as the evaluation drew it
     # (scenario, plant mismatch and MPPI noise all from the seed; run it with --mismatch to
     # match the evaluation). It stops beside an obstacle on the outside of the bend although

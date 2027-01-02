@@ -5,10 +5,10 @@ and draws, per round (train.round_s of driving by all 8 cars; tracks on several 
 rounds take the levels in turn, and every level gets a column of its own, Log/91):
   (a) the return of the laps that ended (as PPO gets it, before VecNormalize's scaling),
   (b) how the laps ended: finished, or failed (collision, stuck, off the track),
-  (c) the obstacle, vibration and slope weights and (d) the three tracking weights the policy
-      picked (geometric mean over its decisions), each per its centre, with the ends of the
-      range. Older runs: no slope before Log/92, until Log/77 the weights of the two cost layers
-      in (c), before Log/60 only those,
+  (c) the vibration and slope weights and (d) the three tracking weights the policy picked
+      (geometric mean over the drives), each per its centre, with the ends of the range. Older
+      runs: in (c) also the obstacles' barrier (Log/79-93), no slope before Log/92, until Log/77
+      the weights of the two cost layers; before Log/60 only those,
   (e) the control rate (in real time a slower machine costs return, Log/44).
 The last round is left out: the training ended in it (or is still running).
 
@@ -27,7 +27,8 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-BLUE, ORANGE, GREY = "#257de0", "#f47230", "#8a8a8a"     # categorical slots 1, 2; reference lines
+BLUE, ORANGE, TEAL, GREY = "#257de0", "#f47230", "#2a9d8f", "#8a8a8a"     # GREY: reference lines
+COLOUR = {"vibration": ORANGE, "rough": ORANGE, "slope": TEAL, "yaw": ORANGE, "speed": TEAL}
 INK, INK2 = "#191919", "#666666"
 FAIL = ("collision", "off_track", "stuck")
 
@@ -53,8 +54,8 @@ TRACKING = {"position": 20.0, "yaw": 40.0, "speed": 5.0}    # and their centres 
 
 
 def weight_names(by):
-    """The weights the run's episodes logged: rl_task.W_NAMES (no slope before Log/92); step,
-    rough, position, yaw, speed in Log/60-77; obs, rough before."""
+    """The weights the run's episodes logged: rl_task.W_NAMES (with obstacle in Log/79-93, no
+    slope before Log/92); step, rough, position, yaw, speed in Log/60-77; obs, rough before."""
     first = next(iter(by.values()))[0]
     return [c[2:-5] for c in first if c.startswith("w_") and c.endswith("_mean")]
 
@@ -81,12 +82,12 @@ def per_round(by, rounds, names):
     for k in rounds:
         rs = by[k]
         ended = [r for r in rs if r["outcome"] != "round_end"]      # whole laps or failures
-        d = np.array([float(r["decisions"]) for r in rs])
+        d = np.array([float(r["time"]) for r in rs]) + 1e-9
         wmean = lambda key: float(np.exp((d * np.log([float(r[key]) for r in rs])).sum() / d.sum()))
         # The control rate leaves out episodes shorter than 1 s: one cut by the round's end
         # right after its restart has time ~0 and an absurd rate (1e9 Hz in Log/64).
         timed = [r for r in rs if float(r["time"]) >= 1.0] or rs
-        d_hz = np.array([float(r["decisions"]) for r in timed])
+        d_hz = np.array([float(r["time"]) for r in timed]) + 1e-9
         out.append(dict(
             round=k, laps=len(ended),
             ret=np.mean([float(r["return"]) for r in ended]) if ended else np.nan,
@@ -144,9 +145,9 @@ def plot_level(axs, pr, names, info, level, last):
     axs[1].plot(x, [p["finished"] for p in pr], color=BLUE, label="finished", **line)
     axs[1].plot(x, [p["failed"] for p in pr], color=ORANGE, label="failed (collision, stuck, off track)", **line)
     axs[1].set_ylim(-5, 105)
-    axs[1].legend(frameon=False, fontsize=8, labelcolor=INK2, loc="center right")
+    axs[1].legend(frameon=False, fontsize=8, labelcolor=INK2, ncol=2, loc="lower right",
+                  bbox_to_anchor=(1.0, 1.0), borderaxespad=0.2)       # beside the title
 
-    colours = [BLUE, ORANGE, "#2a9d8f"]
     others = [n for n in names if n not in TRACKING]
     groups = ((axs[2], others, f"(c) {', '.join(others[:-1])} and {others[-1]} weight per their centre (log scale)"),
               (axs[3], [n for n in names if n in TRACKING], "(d) tracking weights per their centre (log scale)"))
@@ -157,9 +158,9 @@ def plot_level(axs, pr, names, info, level, last):
                     ha="center", va="center", color=INK2, fontsize=9)
             continue
         ax.set_yscale("log")
-        for j, n in enumerate(group):
+        for n in group:
             c = info[n]["centre"]
-            ax.plot(x, [p[f"w_{n}"] / c for p in pr], color=colours[j % len(colours)],
+            ax.plot(x, [p[f"w_{n}"] / c for p in pr], color=COLOUR.get(n, BLUE),
                     label=f"{n} (centre {c:g})", **line)
         ends = sorted({round(info[n][end], 6) for n in group for end in ("lo", "hi")})
         for y, txt, ls in ((1.0, "centre", "--"), *((e, f"range end x{e:.3g}", ":") for e in ends)):

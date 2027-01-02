@@ -21,9 +21,8 @@ struct CarOnGround {
     int n_under = 0;
     UnderbodyPoint under[MAX_UNDERBODY] = {};
 
-    // What it cannot do: dig its underside deeper than max_scrape [m] into the ground, climb
-    // steeper than max_climb or lean more than max_roll (both as slopes, m per m).
-    float max_scrape = 0.0f, max_climb = 0.0f, max_roll = 0.0f;
+    // How deep [m] its underside may go into the ground before it takes damage.
+    float max_scrape = 0.0f;
 
     // BeamNG's accelerometer (gz2): where it sits, metres ahead and left of the state point,
     // and the rate [1/s] of the low-pass filter on its signal.

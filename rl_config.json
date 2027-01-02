@@ -1,7 +1,7 @@
 {
     "_about": "Every RL setting in one file (Log/48, trimmed in Log/52): the task (timing, episode, action, reward, observation), the BeamNG setup, PPO, and the settings of train_beamng.py and eval_beamng.py (their command lines give only the run's name, the track and, in eval_beamng.py, the model and the rounds). rl_settings.py reads it; rl_task.py and beamng_rl_env.py take the task from it. Not here: the MPPI's own settings (config.json), the track itself (a track file in data/beamng_rl/tracks/, named by train.track) and the layout generator that writes track files (rl_scenarios.py). Every training saves a copy in its run folder (rl_runs/<name>/rl_config.json) with its train section set to the values it ran with, and eval_beamng.py evaluates a model with that copy. RL_CONFIG=<file> (environment variable) makes a script read another file. Keys starting with _ are comments; _comments at the end explains every key.",
     "timing": {
-        "decision_steps": 10,
+        "sample_s": 2.0,
         "settle_s": 0.6,
         "grace_s": 1.0
     },
@@ -13,7 +13,6 @@
         "off_track_m": 3.0
     },
     "action": {
-        "obstacle": [20.0, 200.0, 2000.0],
         "vibration": [10.0, 100.0, 1000.0],
         "slope": [30.0, 300.0, 1000.0],
         "position": [0.05, 5.0, 50.0],
@@ -26,7 +25,6 @@
         "c_slope": 10.0,
         "c_near": 2.0,
         "c_dev": 0.0,
-        "c_smooth": 0.1,
         "near_margin_m": 0.25,
         "dev_free_m": 0.5,
         "r_finish": 20.0,
@@ -37,8 +35,9 @@
         "lateral_m": [-2.0, -1.0, 0.0, 1.0, 2.0],
         "height_scale": 0.2,
         "slope_scale": 0.2,
+        "vib_window_s": 0.5,
         "vib_scale": 0.5,
-        "rate_ema": 0.3
+        "rate_ema": 0.03
     },
     "beamng": {
         "n_cars": 8,
@@ -46,12 +45,12 @@
         "slots": [[2, 26], [54, 88], [84, 6], [-48, 10], [-102, 0], [-84, -80], [-2, -82], [56, -86]]
     },
     "ppo": {
-        "n_steps": 512,
-        "batch_size": 512,
+        "n_steps": 128,
+        "batch_size": 128,
         "n_epochs": 10,
         "learning_rate": 0.0002,
-        "gamma": 0.99,
-        "gae_lambda": 0.95,
+        "gamma": 0.96,
+        "gae_lambda": 0.815,
         "clip_range": 0.2,
         "net_arch": [128, 128],
         "log_std_init": -1.0,
@@ -59,15 +58,10 @@
         "device": "cpu"
     },
     "train": {
-        "steps": 200000,
+        "steps": 50000,
         "track": ["data/beamng_rl/tracks/train", "data/beamng_rl/tracks/jv_train"],
         "round_s": 128.0,
-        "seed": 7,
-        "init_action": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        "sde": true,
-        "sde_freq": 16,
-        "sde_log_std": -2.5,
-        "obs_hz": true
+        "seed": 7
     },
     "eval": {
         "track": "data/beamng_rl/tracks/test",
@@ -75,7 +69,7 @@
     },
     "_comments": {
         "timing": {
-            "decision_steps": "Control steps per RL decision. Decision period = decision_steps x delta_t (config.json, 0.05 s) = 0.5 s.",
+            "sample_s": "One PPO sample per car lasts this long [s] (Log/94). The policy itself sets the weights at every control step (25 Hz); in training a random offset on its action makes the car try other weights. The offset stays the same for sample_s, then PPO draws the next one, and what PPO learns from is the reward collected meanwhile. 2 s, because that long the car takes to answer a change of the weights: its speed and its line have settled after 1.5-2 s (measured in BeamNG, Log/94). Much shorter offsets average out before the car has reacted, much longer ones cover several places of the road at once (the car drives up to 5 m in 2 s). In the evaluation there is no offset. Until Log/94 PPO set the weights only every 0.5 s (decision_steps 10), and one offset stayed for 16 of those decisions (gSDE): a car was often slow because of its own offset, and PPO learnt the wrong sign from it.",
             "settle_s": "After a restart the car drops ~0.5 m and settles this long [s] before it drives.",
             "grace_s": "No roughness penalty this long [s] after a start (the gz2 filter settles)."
         },
@@ -87,8 +81,7 @@
             "off_track_m": "The episode fails when the lateral error exceeds this [m]."
         },
         "action": {
-            "_about": "The six weights of the MPPI's cost that PPO sets, each as [lowest, centre, highest]: action 0 = the centre, the controller's own value in config.json; -1 = the lowest, +1 = the highest, in between on a log scale. In this form since Log/92 (before: the centres base_w_* and the decades they spanned, the same ranges).",
-            "obstacle": "The obstacles' barrier (CBF): the cost per step is weight x exp(-20 h) once the car's body is within h < 0.2 m of an obstacle of the list (config.json CBF_PARAMETERS, the same 200). It sets how much distance the car keeps, not whether it avoids: a collision costs 1e9 whatever the weight is. PPO sets it since Log/79; from Log/60 to Log/77 the barrier was fixed and PPO set the weights of two cost layers (steps, roughness), which the elevation map replaced.",
+            "_about": "The five weights of the MPPI's cost that PPO sets, each as [lowest, centre, highest]: action 0 = the centre, the controller's own value in config.json; -1 = the lowest, +1 = the highest, in between on a log scale. In this form since Log/92 (before: the centres base_w_* and the decades they spanned, the same ranges). The obstacles' barrier (CBF) is not among them: its weights are config.json's (CBF_PARAMETERS). PPO set its distance part's weight too from Log/79 to Log/98 (20 to 2000 around 200); fixed since Log/99 (the user's choice): it changed no outcome on the 80 test roads (kinematic plant), and with 20 or 50 the car touched an obstacle in a bend.",
             "vibration": "The vibration: the cost per step is weight x a_z^2, a_z = the vertical acceleration [m/s^2] the MPPI predicts for the car's four wheels on the elevation map (config.json VIBRATION_WEIGHT, the same 100, Log/78).",
             "slope": "The slope (Log/92, the user's choice): the cost per step is weight x (pitch^2 + roll^2), the slope [m per m] the car stands on uphill and sideways on the elevation map (config.json SLOPE_WEIGHT, the same 300). It draws the car to flatter ground; on a climb with no way around it slows the car, so PPO can take it down to 30.",
             "position": "The MPPI's tracking weights (position = x and y, yaw, speed; the terminal cost takes the same values): centres = config.json stage_cost_weight. 5 / 40 / 12.5 since Log/78 (the user's choice): standing still costs more than going 1.5 m around a patch (78 against 11 per step; with 20 / 40 / 5 it was 31 against 45, so the car stopped).",
@@ -101,7 +94,6 @@
             "c_slope": "Slope penalty: c_slope x (pitch^2 + roll^2) x dt, the slope [m per m] the car stands on, from its attitude as BeamNG measures it (Log/92, the user's choice): 0.7 per second on 15 degrees, 0.3 on 10. Same form as the MPPI's slope cost, whose weight PPO sets (action.slope).",
             "c_near": "Near-miss penalty per control step: c_near x max(0, near_margin_m - clearance).",
             "c_dev": "Deviation penalty: c_dev x max(0, |lateral error| - dev_free_m)^2 x dt. 0 since Log/61 (user's choice): the reward judges the outcome (progress, time, vibration, near misses, failures), not how close the car stays to the reference path, so going around rough ground is not punished; the MPPI's own tracking cost (the position weight PPO sets) still pulls the car to the path, and episode.off_track_m ends a lap that strays too far. It was 2 in Log/22-60.",
-            "c_smooth": "Per decision: c_smooth x |a - a_prev|^2. The evaluations leave it out of the task return.",
             "near_margin_m": "See c_near.",
             "dev_free_m": "See c_dev.",
             "r_finish": "Bonus for a finished lap.",
@@ -112,16 +104,17 @@
             "lateral_m": "... at these lateral offsets [m]: 8 x 5 = 40 places. From the elevation map it gets the general slope of the ground there, the plane through the places, as two numbers (uphill ahead, uphill to the left), and at each place how far it lies above or below that plane (without the sign: Log/79); from the obstacle list whether one stands there (within half the car's width). Until Log/92 the heights were taken from the ground under the car and the slope was not a number of its own: on Johnson Valley's slopes they then told little about the ground's own shape (the user's choice, Log/91-92). Changing either list changes the observation size, and trained models no longer fit.",
             "height_scale": "Height [m] / height_scale = the observation: a bump or a dip of 0.2 m reads 1.",
             "slope_scale": "Slope [m per m] / slope_scale = the observation: 11 degrees reads 1.",
+            "vib_window_s": "The vibration the policy sees: RMS of the measured a_z over the last so many seconds.",
             "vib_scale": "Measured vibration RMS [m/s^2] / vib_scale = the observation.",
-            "rate_ema": "With train.obs_hz: weight of the newest 0.5 s window in the control-rate average (Log/45)."
+            "rate_ema": "The car's control rate, which the policy sees too (Log/45): weight of the newest control step in the average time per step; 0.03 averages over about 1.3 s."
         },
         "beamng": {
             "n_cars": "Cars, i.e. parallel environments, in one BeamNG (at most one per slot).",
             "base_port": "Car k's MppiCpp listens on base_port + 2k and answers on base_port + 2k + 1.",
             "slots": "Start spots [x0, y0] of the ovals on tech_ground; oval k covers x in [x0, x0+30], y in [y0-30, y0+30], >= 20 m from the next and clear of trees and rocks (Log/41)."
         },
-        "ppo": "stable-baselines3 PPO (train_beamng.py). n_steps = decisions per environment and update (x 8 cars = 4096). gamma 0.99 and gae_lambda 0.95 look ~17 decisions (8 s) ahead. log_std_init -1 = exploration std 0.37 without gSDE (with gSDE: train.sde_log_std). normalize_reward: VecNormalize scales the reward only; observations stay raw. A checkpoint is saved after every update; the same command goes on from the last one if the training stopped early (Log/93).",
-        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = RL decisions of all cars together. track = the training tracks: folders of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. BeamNG holds one level at a time, so with tracks on several levels the rounds take the levels in turn (Log/91). data/beamng_rl/tracks/train: our own 200, layout seeds 100-199 of profile genis (Log/57) and 300-399 of profile yama (very rough patches on the road with smooth ground beside them, Log/77); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. jv_train: 162 winding routes past the rocks in the west half of BeamNG's Johnson Valley, 63 jv10e* on ground up to 10 deg and 99 jv16e* on 10-16 deg (Log/91; the tests, jv_test10 and jv_test16, are in its east half); each file says which command of beamng_level.py wrote it. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). 128 s = half of one PPO update (ppo.n_steps 512 x 0.5 s = 256 s), so every update sees both levels equally; 300 until Log/79, with one level. seed = PPO's seed and the draw of the tracks per round. init_action = the policy's initial mean action and every episode's start weights, one number per weight (rl_task.W_NAMES: obstacle, vibration, slope, position, yaw, speed): 0 = the centres. sde, sde_freq, sde_log_std: gSDE exploration (Log/45); obs_hz: the control-rate input (Log/45). In a run folder's copy this section holds the values the run used (eval_beamng.py reads the track, init_action and obs_hz from it). Until Log/56 these were command-line options.",
+        "ppo": "stable-baselines3 PPO (train_beamng.py). n_steps = samples (timing.sample_s) per car and update: 128 x 2 s = 256 s of driving, x 8 cars = 1024. gamma and gae_lambda are per sample: together they look ~8 s ahead, like the 0.99 and 0.95 per 0.5 s until Log/94. log_std_init -1 = the exploration's std is 0.37 at the start, in units of the action (1 = from a weight's centre to the end of its range); PPO changes it while it learns. normalize_reward: VecNormalize scales the reward only; observations stay raw. A checkpoint is saved after every update; the same command goes on from the last one if the training stopped early (Log/93).",
+        "train": "train_beamng.py's settings; its command line gives only --name (the run folder rl_runs/<name>) and --track. steps = PPO samples of all cars together: 50000 x 2 s / 8 cars = 3.5 h of driving = 98 rounds. track = the training tracks: folders of track files (every round each of the 8 cars gets a different one, drawn at random with seed) or one track file (path relative to the project, or a name in data/beamng_rl/tracks/) on all 8 ovals. BeamNG holds one level at a time, so with tracks on several levels the rounds take the levels in turn (Log/91). data/beamng_rl/tracks/train: our own 200, layout seeds 100-199 of profile genis (Log/57) and 300-399 of profile yama (very rough patches on the road with smooth ground beside them, Log/77); python rl_scenarios.py --seed a:b --out <folder> writes such a set, --seed N one file. jv_train: 162 winding routes past the rocks in the west half of BeamNG's Johnson Valley, 63 jv10e* on ground up to 10 deg and 99 jv16e* on 10-16 deg (Log/91; the tests, jv_test10 and jv_test16, are in its east half); each file says which command of beamng_level.py wrote it. t2014 = layout seed 2014 (Log/50). round_s = simulated seconds between scenario reloads (the episodes running then end as truncated). 128 s = half of one PPO update (ppo.n_steps 128 x 2 s = 256 s), so every update sees both levels equally; 300 until Log/79, with one level. seed = PPO's seed and the draw of the tracks per round. In a run folder's copy this section holds the values the run used. The policy starts at the weights' centres (action 0).",
         "eval": "eval_beamng.py's default. The test asks whether the policy drives the track properly: one car drives the test tracks with the policy (deterministic), BeamNG's window open, the reference path drawn in blue and the car's path in red, and after each lap a figure of the path driven with the speed, the weights, the vertical acceleration and the distance to obstacles (Log/56). track = the test tracks: default data/beamng_rl/tracks/test, 40 tracks the training never sees: layout seeds 2000-2019 of profile genis, the old evaluation set of Log/42-45 (Log/57), and 2100-2119 of profile yama (Log/77). repeats = laps per track (one lap per round). For experiments --cars 8 drives the training's eight ovals at once (needed for --fixed constants); --headless turns the window off. In an evaluation folder's copy this section holds the values used."
     }
 }

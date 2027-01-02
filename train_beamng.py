@@ -6,7 +6,8 @@ tracks: by default our own 200 (data/beamng_rl/tracks/train) and the routes in t
 of BeamNG's Johnson Valley (tracks/jv_train). The rounds take the two levels in turn (Log/91)
 and every round each car gets a different track, drawn at random. The test tracks (tracks/test,
 jv_test10, jv_test16) are never used here (Log/57). BeamNG is paused only while PPO updates its
-network after each rollout (8 x 512 decisions = 256 s of driving = 2 rounds, one per level).
+network after each rollout (8 x 128 samples of 2 s = 256 s of driving = 2 rounds, one per level).
+The policy sets the weights at every control step; what a sample is: beamng_rl_env.py.
 
 Usage:   python train_beamng.py --name beamng_ppo                (tracks: rl_config.json)
          the same command again: a run that stopped early goes on from its last checkpoint
@@ -14,8 +15,8 @@ Usage:   python train_beamng.py --name beamng_ppo                (tracks: rl_con
          python train_beamng.py --name beamng_ppo_t2003 --track t2003      (one track)
 Track files from layout seeds: python rl_scenarios.py --seed N, or --seed a:b --out <folder>.
 
-Everything else is set in rl_config.json: its train section (length, PPO's seed, start
-weights, gSDE, the rate input) and its ppo section; RL_CONFIG=<file> reads another file.
+Everything else is set in rl_config.json: its train section (length, rounds, PPO's seed) and its
+ppo section; RL_CONFIG=<file> reads another file.
 Outputs in rl_runs/<name>/: rl_config.json (the settings this run used, the track in its
 train section; eval_beamng.py evaluates with them), episodes_beamng.csv (one row per
 episode), rounds.csv, progress.txt, a checkpoint ckpt_*.zip after every PPO update, final.zip,
@@ -30,27 +31,27 @@ import time
 from collections import Counter
 
 import numpy as np
-import torch as th
 from stable_baselines3 import PPO
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList
 from stable_baselines3.common.vec_env import VecNormalize
 
 import rl_settings
-from beamng_rl_env import N_CARS, OWN_LEVEL, BeamNGVecEnv, to_weights
+from beamng_rl_env import BASE_W, N_CARS, OWN_LEVEL, SAMPLE_S, BeamNGVecEnv, policy_function
 from rl_scenarios import load_tracks
 from rl_settings import RL
 from rl_task import W_NAMES, WORK_DIR
 
 
 class PauseForUpdates(BaseCallback):
-    """BeamNG runs only while PPO collects decisions; during an update no car would get
-    new weights, so the simulation waits."""
+    """BeamNG runs only while PPO collects samples; during an update it waits, and then the cars
+    drive on with the new policy."""
 
     def __init__(self, benv):
         super().__init__()
         self.benv = benv
 
     def _on_rollout_start(self):
+        self.benv.set_policy(policy_function(self.model))
         self.benv.resume()
 
     def _on_rollout_end(self):
@@ -93,7 +94,7 @@ class Progress(BaseCallback):
                 continue
             done = [r for r in rec if r["outcome"] != "round_end"]
             fin = np.mean([r["outcome"] == "finished" for r in done]) if done else float("nan")
-            line = (f"[{self.num_timesteps:7d} decisions | {(time.monotonic() - self.t0) / 60:6.1f} "
+            line = (f"[{self.num_timesteps:7d} samples | {(time.monotonic() - self.t0) / 60:6.1f} "
                     f"min | round {self.benv.round}] {level}, last {len(rec)} episodes: "
                     f"finished {100 * fin:.0f}% | return "
                     f"{np.mean([r['return'] for r in done]) if done else float('nan'):7.2f} | "
@@ -136,18 +137,13 @@ def main():
     else:
         os.makedirs(run_dir, exist_ok=True)
         rl_settings.save_copy(run_dir, train=dict(track=args.track))
-    start, sde = D["init_action"], bool(D["sde"])
-    w0 = to_weights(start)
-    sde_text = f"every {D['sde_freq']} decisions" if sde else "off"
     levels = Counter(t.get("level", OWN_LEVEL) for t in tracks)
     print(f"[train_beamng] {N_CARS} cars, tracks: "
           f"{' and '.join(f'{n} on {level}' for level, n in levels.items())}, "
-          f"rounds of {D['round_s']:g} s, {D['steps']} decisions, "
-          f"start {'/'.join(f'{x:.3g}' for x in w0)} ({'/'.join(W_NAMES)}), gSDE {sde_text}, "
-          f"rate input {'on' if D['obs_hz'] else 'off'}, settings {rl_settings.PATH} "
-          f"-> {run_dir}{f', goes on from {ckpt}' if ckpt else ''}", flush=True)
-    benv = BeamNGVecEnv(run_dir, tracks, round_s=D["round_s"], start_action=start,
-                        obs_hz=D["obs_hz"], seed=D["seed"])
+          f"rounds of {D['round_s']:g} s, {D['steps']} samples of {SAMPLE_S:g} s, "
+          f"start {'/'.join(f'{x:.3g}' for x in BASE_W)} ({'/'.join(W_NAMES)}), "
+          f"settings {rl_settings.PATH} -> {run_dir}{f', goes on from {ckpt}' if ckpt else ''}", flush=True)
+    benv = BeamNGVecEnv(run_dir, tracks, round_s=D["round_s"], seed=D["seed"])
     scale = os.path.join(run_dir, "vecnormalize.pkl")
     try:
         if ckpt:
@@ -162,15 +158,11 @@ def main():
             model = PPO("MlpPolicy", venv, n_steps=P["n_steps"], batch_size=P["batch_size"],
                         n_epochs=P["n_epochs"], learning_rate=P["learning_rate"],
                         gamma=P["gamma"], gae_lambda=P["gae_lambda"], clip_range=P["clip_range"],
-                        use_sde=sde, sde_sample_freq=D["sde_freq"] if sde else -1,
                         policy_kwargs=dict(net_arch=list(P["net_arch"]),
-                                           log_std_init=D["sde_log_std"] if sde
-                                           else P["log_std_init"]),
+                                           log_std_init=P["log_std_init"]),
                         seed=D["seed"], device=P["device"], verbose=0)
-            # The mean action is action_net's output: its weights start near 0 (orthogonal init,
-            # gain 0.01) and its bias at 0, so the bias sets where the policy starts.
-            with th.no_grad():
-                model.policy.action_net.bias.copy_(th.tensor(start, dtype=th.float32))
+        # A new policy starts at action 0, the centres: its last layer starts near 0
+        benv.set_policy(policy_function(model))        # the cars drive from the first round on
         model.learn(int(D["steps"]) - model.num_timesteps, reset_num_timesteps=False,
                     callback=CallbackList([
                         SaveAfterUpdates(run_dir), PauseForUpdates(benv),

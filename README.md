@@ -2,19 +2,19 @@
 
 MPPI path-tracking controller in C++/CUDA for a car driving among obstacles and over rough
 ground. It drives a soft-body car in BeamNG.tech over UDP, and a reinforcement-learning
-environment (PPO) around it tunes six of the controller's cost weights. It started as a C++
+environment (PPO) around it tunes five of the controller's cost weights. It started as a C++
 port of [python_simple_mppi](https://github.com/MizuhoAOKI/python_simple_mppi).
 
 ## How the RL part fits together
 
 ```
-train_beamng.py   PPO: every 0.5 s six weights per car (obstacle, vibration, slope, position, yaw, speed)
+train_beamng.py   PPO: at every control step five weights per car (vibration, slope, position, yaw, speed)
       |
 beamng_rl_env.py  8 cars = 8 parallel environments; reward, observation and episode
       |           rules from rl_task.py, the tracks from rl_scenarios.py (every round
       |           each car drives a different training track)
       |           each car's thread, ~25 times a second:
-      |             car state + the six weights   -->  MppiCpp.exe (one per car, UDP)
+      |             car state + the five weights  -->  MppiCpp.exe (one per car, UDP)
       |             steering + acceleration       <--
       v
 BeamNG            8 etk800s, each on its own copy of the oval with the track's obstacles
@@ -23,22 +23,25 @@ BeamNG            8 etk800s, each on its own copy of the oval with the track's o
                   measured vertical acceleration come back to the environment
 ```
 
-The MPPI does the driving; PPO only sets the weights of its cost: the obstacles' barrier (CBF), the
-vibration, the slope, and the tracking of position, heading and speed.
+The MPPI does the driving; PPO only sets the weights of its cost: the vibration, the slope, and the
+tracking of position, heading and speed. The obstacles' barrier (CBF) is the controller's own.
 
 The ground is one **elevation map**: the same heights that make BeamNG's terrain. The MPPI puts the
 car's four wheels on it in every rollout, pays for the vibration it predicts and for the slope it
-stands on, and drops rollouts the car cannot drive (its underside digs in, too steep, too much lean;
-limits measured in BeamNG). PPO reads the map at 40 places ahead: the general slope there as two
-numbers (uphill ahead, uphill to the left), and how far each place lies above or below it. The
-obstacles are a separate **list** of circles: the MPPI's barrier avoids them, and PPO sees at the same
-40 places whether one stands there.
+stands on, and drops rollouts in which the car's underside digs into the ground. PPO reads the map at
+40 places ahead: the general slope there as two numbers (uphill ahead, uphill to the left), and how
+far each place lies above or below it. The obstacles are a separate **list** of circles: the MPPI's
+barrier avoids them, and PPO sees at the same 40 places whether one stands there. The barrier has two
+parts (`CBF_PARAMETERS` in `config.json`): the distance of the car's body to an obstacle, and its
+direction, i.e. whether the car would hit it if it went on the way it is heading. The second one takes
+the car past an obstacle in the middle of the path; with the distance alone it stopped there. Both
+weights are fixed.
 
 All RL settings are in `rl_config.json`; the command lines take only what changes from run to run
-(a run's name, a track, a model). Policies trained before the slope's weight (until Log/91: five
-weights) need the code of commit `46cc1be`, those from before the elevation map (until Log/77: the
-weights of a step and a roughness layer) that of `5452bb7`; the layers themselves were last in commit
-`fe0b253`.
+(a run's name, a track, a model). Older policies need older code: those that set the weights every
+0.5 s, the barrier's among them (until Log/93), commit `b03438f`, those before the slope's weight
+(until Log/91) `46cc1be`, those before the elevation map (until Log/77: the weights of a step and a roughness layer)
+`5452bb7`; the layers themselves were last in commit `fe0b253`.
 
 ## Layout
 
@@ -47,7 +50,7 @@ weights of a step and a roughness layer) that of `5452bb7`; the layers themselve
 | File | Role |
 |------|------|
 | `main.cpp`, `MPPIController.*`, `mppi_core.cu`, `UDP.*` | `MppiCpp.exe`: `beamng` mode for the bridge, `server` mode for the RL environment |
-| `ground_model.h` | the elevation map and the car on it (wheels, underside, limits), shared by the controller and the CUDA code |
+| `ground_model.h` | the elevation map and the car on it (wheels, underside), shared by the controller and the CUDA code |
 | `config.json` | the controller's configuration: MPPI parameters, cost weights, the car on the ground, file paths (each key is documented in its `_README` block) |
 | `calibration/` | etk800 system identification behind the vehicle values in `config.json` |
 
@@ -67,11 +70,11 @@ weights of a step and a roughness layer) that of `5452bb7`; the layers themselve
 | File | Role |
 |------|------|
 | `rl_config.json`, `rl_settings.py` | every RL setting, each key explained in the file's `_comments` block; every training keeps a copy in its run folder |
-| `rl_task.py` | the task: decision period, reward, episode rules, collision check, observation grid, the MPPI's UDP protocol |
+| `rl_task.py` | the task: reward, episode rules, collision check, observation grid, the MPPI's UDP protocol |
 | `rl_scenarios.py`, `data/beamng_rl/tracks/` | the ground of a track (BeamNG's terrain and the elevation map come from the same function); track files and the generator that writes them: `train/` (200 training tracks: layout seeds 100–199 of profile `genis`, 300–399 of `yama`), `test/` (40 test tracks the training never sees: seeds 2000–2019 and 2100–2119); `yama` tracks have very rough patches on the road with smooth ground beside them, `t2014.json` (Log/50); `jv_train/`: 162 training routes in the west half of BeamNG's Johnson Valley, `jv_test10/`, `jv_test16/`: 20 + 20 test routes in its east half, on ground up to 10° (`jv10…`) and 10–16° steep (`jv16…`), written by `beamng_level.py` (each file names the command) |
 | `beamng_level.py` | the ground and the solid objects of a level that comes with BeamNG, read from its files; picks winding routes beside its rocks |
 | `beamng_cars.py` | BeamNG with 8 cars, each driven by its own `MppiCpp.exe`: cars, obstacles, heightmap, real time |
-| `beamng_rl_env.py` | the environment: 8 cars = 8 parallel environments, reward and observation every 0.5 s |
+| `beamng_rl_env.py` | the environment: 8 cars = 8 parallel environments; every car asks the policy for its weights at every control step |
 | `train_beamng.py` | PPO training |
 | `eval_beamng.py` | does the trained policy drive tracks it has never seen properly? |
 | `plot_training.py` | a training's curves, round by round |
@@ -114,8 +117,7 @@ python rl_scenarios.py --seed 100:200 --out data/beamng_rl/tracks/train   # how 
 python rl_scenarios.py --seed 300:400 --profile yama --out data/beamng_rl/tracks/train   # its tracks with rough patches (test: 2100:2120)
 ```
 
-Everything else (training length, start weights, gSDE, the rate input, reward, PPO) is set
-in `rl_config.json`; `RL_CONFIG=<file>` makes the scripts read another file.
+Everything else (training length, reward, what the policy sees, PPO) is set in `rl_config.json`; `RL_CONFIG=<file>` makes the scripts read another file.
 
 PPO sets every weight with a number a in [−1, 1]: −1 the lowest, 0 the centre, +1 the highest, in
 between on a log scale. `rl_config.json` gives the three per weight (`action`); the centres are the
@@ -123,7 +125,7 @@ controller's own values in `config.json`.
 
 | Weight | lowest | centre | highest | cost per step |
 |--------|--------|--------|---------|---------------|
-| obstacle | 20 | 200 | 2000 | w · exp(−20 h) within h < 0.2 m of an obstacle (a collision: 1e9) |
+| obstacle | 20 | 200 | 2000 | w · exp(−20 h) within h < 0.2 m of an obstacle (a collision: 1e9); the barrier's direction part has a fixed weight |
 | vibration | 10 | 100 | 1000 | w · a_z², the predicted vertical acceleration [m/s²] |
 | slope | 30 | 300 | 1000 | w · (pitch² + roll²) of the car on the ground [m per m] |
 | position | 0.05 | 5 | 50 | w · distance² to the path [m] |

@@ -34,10 +34,10 @@ struct StatePacket {
     int32_t valid;       // 0 = not ready yet, 1 = usable
 };
 
-// Python -> C++ (state plus the six cost weights, sent by the RL environment)
-// Python struct format: "dddddii6d" = 96 bytes. A plain StatePacket keeps the current
+// Python -> C++ (state plus the five cost weights, sent by the RL environment)
+// Python struct format: "dddddii5d" = 88 bytes. A plain StatePacket keeps the current
 // weights, so the bridge drives with config.json's.
-constexpr int N_WEIGHTS = 6;
+constexpr int N_WEIGHTS = 5;
 struct StateWeightsPacket {
     double time;
     double x;
@@ -46,8 +46,8 @@ struct StateWeightsPacket {
     double v;
     int32_t valid;
     int32_t pad;
-    double w[N_WEIGHTS];      // the obstacles' barrier (CBF), vibration, slope, and the tracking
-                              // of position (x and y), yaw and speed: rl_task.py W_NAMES
+    double w[N_WEIGHTS];      // vibration, slope, and the tracking of position (x and y), yaw and
+                              // speed: rl_task.py W_NAMES
 };
 
 // Python -> C++ (load a new scenario and restart the controller, server mode only)
@@ -61,7 +61,7 @@ struct ResetPacket {
 
 #pragma pack(pop)
 
-// One received datagram, sorted by kind. Packets are told apart by size (44 / 96 / 264).
+// One received datagram, sorted by kind. Packets are told apart by size (44 / 88 / 264).
 struct IncomingPacket {
     enum Kind { NONE, STATE, RESET } kind = NONE;
     StatePacket state{};

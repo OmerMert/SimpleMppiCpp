@@ -2,7 +2,7 @@
 
 No simulator and no RL: the C++ MPPI (server mode, rl_task.py's protocol) drives the
 kinematic bicycle it assumes itself, optionally with model mismatch drawn once per run
-(steering gain, steering delay, speed lag, yaw noise). The six weights are fixed for the
+(steering gain, steering delay, speed lag, yaw noise). The five weights are fixed for the
 run. A run is repeatable: the layout, the mismatch and the MPPI's sampling noise all come
 from its seed. Reward and episode rules are the RL task's (rl_task.py), so a run's return
 means the same as in the RL evaluations.
@@ -28,6 +28,7 @@ from rl_scenarios import (OVAL, ScenarioGenerator, clearance, kappa_field, track
 
 # Model mismatch per run, drawn uniformly from these ranges (Log/22): steering gain [-],
 # steering delay [control steps, both ends included], speed lag [s], yaw-rate noise [rad/s].
+STEPS = 10      # control steps per call of KinematicSim.step() (0.5 s)
 PLANT_RANGES = {"steer_gain": (0.85, 1.15), "delay_steps": (0, 2), "tau_v_s": (0.0, 0.3),
                 "yaw_noise": (0.0, 0.02)}
 
@@ -88,9 +89,9 @@ class KinematicSim:
     """One MppiCpp.exe driving the kinematic plant around the reference path.
 
     reset(seed, scenario) starts a run: the scenario {'obstacles', 'roughness'} given, or
-    the layout generator's draw for the seed (default profile). step() drives one RL
-    decision period (DECISION_STEPS control steps) with the fixed weights and returns
-    (reward, terminated, truncated, info); info has the episode's statistics at the end.
+    the layout generator's draw for the seed (default profile). step() drives STEPS
+    control steps with the fixed weights and returns (reward, terminated, truncated, info);
+    info has the episode's statistics at the end.
     """
 
     def __init__(self, env_id=0, base_port=5100, randomize_plant=True, scenario_kwargs=None,
@@ -192,7 +193,7 @@ class KinematicSim:
 
     def step(self):
         reward, terminated, truncated = 0.0, False, False
-        for _ in range(E.DECISION_STEPS):
+        for _ in range(STEPS):
             steer, accel, solve_ms = self._solve(self.t, self.state)
             self.ep["solve_ms"].append(solve_ms)
             s_before = self.path.s[self.idx]

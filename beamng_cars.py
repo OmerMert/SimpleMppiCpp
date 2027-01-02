@@ -19,6 +19,7 @@ Until Log/56 these parts lived in the measurement scripts of Log/38 and Log/41;
 experiments/beamng_speed_test.py uses them from here.
 """
 import csv
+import ctypes
 import glob
 import json
 import math
@@ -30,6 +31,7 @@ import threading
 import time
 
 import numpy as np
+import psutil
 from PIL import Image
 from beamngpy import Scenario, Vehicle
 
@@ -154,6 +156,28 @@ def restore_fps_settings(snap):
         print(f"[beamng] WARNING: could not put the frame-limit settings back: {e}")
 
 
+def keep_fine_timer():
+    """Call after BeamNG has opened: Windows is to honour its timer request even when nobody sees
+    its window (training has none). Windows 11 may ignore it then, hours into a run too: the frame
+    limiter oversleeps, a frame takes 28-31 ms instead of 20, and the control rate falls from 25
+    to 16-18 Hz while the computer idles (Log/100). Lasts as long as this BeamNG runs."""
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = ctypes.c_void_p
+    k.SetProcessInformation.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                        ctypes.c_ulong]
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    # PROCESS_POWER_THROTTLING_STATE: version 1, IGNORE_TIMER_RESOLUTION (4) set by us, to off
+    state = (ctypes.c_ulong * 3)(1, 4, 0)
+    for p in psutil.process_iter(["name"]):
+        if (p.info["name"] or "").lower().startswith("beamng"):
+            h = k.OpenProcess(0x0200, False, p.pid)                # PROCESS_SET_INFORMATION
+            if not h or not k.SetProcessInformation(h, 4, state, ctypes.sizeof(state)):
+                print("[beamng] WARNING: Windows may ignore BeamNG's timer request; the control "
+                      "rate can fall to 16 Hz", flush=True)
+            if h:
+                k.CloseHandle(h)
+
+
 def set_realtime(bng, fps_limit):
     """The bridge's realtime switch: frame limit (50 like the bridge, or none), the sim on
     its own clock, resumed. BeamNG still answers requests once per frame."""
@@ -274,7 +298,7 @@ class Mppi:
         raise RuntimeError(f"MppiCpp on port {self.port_cpp} did not answer the ResetPacket")
 
     def solve(self, t, s, w):
-        """State s = (x, y, yaw, v) and the six weights w (rl_task.W_NAMES) -> ControlPacket
+        """State s = (x, y, yaw, v) and the five weights w (rl_task.W_NAMES) -> ControlPacket
         (t, steer, accel, solve_ms, flag)."""
         x, y, yaw, v = s
         self.sock.sendto(struct.pack(E.STATE_W_FMT, t, x, y, yaw, max(0.0, v), 1, 0, *w),
@@ -426,6 +450,8 @@ def to_start(bng, cars):
         c.veh.sensors.poll("state")
         x, y, yaw, _ = c.mppi_state()
         turn = math.degrees(abs((yaw - c.yaw0 + math.pi) % (2.0 * math.pi) - math.pi))
-        if math.hypot(x, y) > 0.5 or turn > 5.0:         # so far at most 2 cm and 0.2 deg
+        # On flat ground at most 2 cm and 0.2 deg; 14 cm and 5.8 deg where the start lay on a slope
+        # of 7 deg ahead and 9 deg sideways (Log/101). The MPPI starts from where the car stands.
+        if math.hypot(x, y) > 0.5 or turn > 15.0:
             raise RuntimeError(f"car {c.k} stands {math.hypot(x, y):.2f} m and {turn:.1f} deg "
                                "from its start")
