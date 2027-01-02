@@ -13,7 +13,8 @@
         "param_exploration": "Fraction of samples drawn as PURE noise instead of (previous plan + noise). 0 = all exploitation.",
         "param_lambda": "MPPI temperature. Lower = greedier (weights concentrate on the best samples).",
         "param_alpha": "Feeds the control cost: gamma = param_lambda * (1 - param_alpha).",
-        "sigma": "Sampling noise covariance [[steer, 0], [0, accel]]. Lowering the steer term (0.075 -> 0.05) removed the steering weave at the source; do not raise it to force obstacle avoidance.",
+        "sigma": "Covariance of the sampling noise at every step, [[steer, 0], [0, accel]] in rad^2 and (m/s^2)^2. Half of what it was (0.158 / 2) while the noise was drawn anew at every step: with noise_correlation less noise goes further to the side, and the steering works as much as before (Log/78, Log/102).",
+        "noise_correlation": "How slowly a sample's noise changes along the horizon: its correlation between neighbouring steps, at least 0 and below 1 (first-order autoregressive; the covariance stays sigma at every step). 0 = drawn anew at every step, as until Log/101: left and right then cancel out, and of 1000 samples on a straight none was 1 m to the side after 5 m; with 0.95 every third is. Such samples let the car go around a very rough patch in time, above all in a bend whose inner side is the free one (Log/102). 0.90 to 0.98 worked alike (Log/101). Low-frequency sampling: Vlahov et al., RA-L 2024.",
         "stage_cost_weight": "Per-step tracking weights [x, y, yaw, v]. 5 / 40 / 12.5 since Log/78: standing still costs more than going 1.5 m around a patch (it was 20 / 40 / 5, where stopping was the cheaper one). PPO's centres: rl_config.json action.position / yaw / speed, the same numbers.",
         "terminal_cost_weight": "Same weights applied once at the end of the horizon.",
         "OBSTACLES_FILE": "The bridge's scenario master (Log/26): a JSON object with 'obstacles' ([x, y, r] circles) and 'roughness_zones' ([x, y, R, A, wavelength]), metres, MPPI frame, edited by hand. make_beamng_scenario.py builds from it the folder the bridge gives MppiCpp.exe (the obstacle list for the CBF and the hard collision check, and the elevation map); the bridge places the same obstacles and the same ground in BeamNG. The RL environment drives track files instead (rl_config.json train.track).",
@@ -38,14 +39,15 @@
     "param_alpha": 0.98,
     "sigma": [
         [
-            0.158,
+            0.079,
             0
         ],
         [
             0,
-            2
+            1
         ]
     ],
+    "noise_correlation": 0.95,
     "stage_cost_weight": [
         5,
         5,

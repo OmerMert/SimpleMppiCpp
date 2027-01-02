@@ -125,12 +125,14 @@ controller's own values in `config.json`.
 
 | Weight | lowest | centre | highest | cost per step |
 |--------|--------|--------|---------|---------------|
-| obstacle | 20 | 200 | 2000 | w · exp(−20 h) within h < 0.2 m of an obstacle (a collision: 1e9); the barrier's direction part has a fixed weight |
 | vibration | 10 | 100 | 1000 | w · a_z², the predicted vertical acceleration [m/s²] |
 | slope | 30 | 300 | 1000 | w · (pitch² + roll²) of the car on the ground [m per m] |
 | position | 0.05 | 5 | 50 | w · distance² to the path [m] |
 | yaw | 0.4 | 40 | 400 | w · heading error² [rad] |
 | speed | 0.125 | 12.5 | 125 | w · (v − 2.5)² [m/s] |
+
+The obstacles' weight is fixed (`config.json` `CBF_PARAMETERS`): 200 · exp(−20 h) per step within
+h < 0.2 m of an obstacle, plus the barrier's direction part; a collision costs 1e9.
 
 The MPPI's stall test cases (kinematic plant, no simulator): `python stall_test.py [case] [--mismatch]`.
 
@@ -142,6 +144,7 @@ The MPPI's stall test cases (kinematic plant, no simulator): `python stall_test.
 | T         | Prediction steps into the future.          | Better foresight for curves.                               | late reactions.                               |
 | lambda    | Selectivity of the algorithm.              | "Average" behavior, sluggish response.                     | "Greedy" behavior, jerky/unstable.            |
 | Sigma     | Variance of the control noise.             | Explores wider paths (can be unstable).                    | Converges to local minima (stuck).            |
+| noise_correlation | How slowly a sample's noise changes along the horizon (0 = new at every step, < 1). | Samples go further to the side and find the way around. | Left and right cancel out, all samples stay near the last plan. |
 | alpha     | Balance between effort vs. tracking.       | (Near 1.0): Aggressive tracking.                           | (Near 0.0): Lazy, fuel-efficient driving.     |
 
 ## Reference

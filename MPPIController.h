@@ -59,6 +59,7 @@ public:
         double param_lambda,
         double param_alpha,
         const Matrix2d& sigma,
+        double noise_correlation,
         const Vector4d& stage_cost_weight,
         const Vector4d& terminal_cost_weight,
         const std::vector<Obstacle>& obstacles,
@@ -120,7 +121,8 @@ private:
     double param_lambda; //  constant parameter of mppi
     double param_alpha; //  constant parameter of mppi
     double param_gamma; //  constant parameter of mppi
-    Matrix2d Sigma; // deviation of noise
+    Matrix2d Sigma; // covariance of the noise at every step
+    double noise_correlation; // of a sample's noise between neighbouring steps, 0 <= r < 1
     Vector4d stage_cost_weight;
     Vector4d terminal_cost_weight;
     std::vector<Obstacle> obstacles;
@@ -168,7 +170,8 @@ private:
     // Clamp a control input to the actuator limits
     Control _g(const Control& v) const;
 
-    // Draw the K x T noise samples ~ N(0, Sigma)
+    // Draw the noise of the K samples over T steps: ~ N(0, Sigma) at every step, changing slowly
+    // along the horizon (noise_correlation)
     MatrixXd _calc_epsilon();
 
     // Information-theoretic sample weights from the rollout costs

@@ -27,6 +27,7 @@ double param_lambda;
 double param_alpha;
 
 Matrix2d sigma;
+double noise_correlation;
 Vector4d stage_cost_weight;
 Vector4d terminal_cost_weight;
 
@@ -89,6 +90,7 @@ void ReadConfig() {
 
     sigma << cfg["sigma"][0][0], cfg["sigma"][0][1],
              cfg["sigma"][1][0], cfg["sigma"][1][1];
+    noise_correlation = cfg["noise_correlation"];
 
     stage_cost_weight    << cfg["stage_cost_weight"][0],    cfg["stage_cost_weight"][1],
                             cfg["stage_cost_weight"][2],    cfg["stage_cost_weight"][3];
@@ -436,7 +438,7 @@ int main(int argc, char* argv[]) {
         delta_t, wheel_base, max_steer_abs, max_accel_abs,
         ref_path, horizon_step_T, number_of_samples_K,
         param_exploration, param_lambda, param_alpha,
-        sigma, stage_cost_weight, terminal_cost_weight,
+        sigma, noise_correlation, stage_cost_weight, terminal_cost_weight,
         {}, influence_radius, cbf_weight, decay_rate,    // {}: a scenario brings the obstacles
         direction_weight, direction_range
     );

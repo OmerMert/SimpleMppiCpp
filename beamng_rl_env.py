@@ -187,7 +187,9 @@ class CarWorker(threading.Thread):
         self.path, self.ground = OVAL, None     # the track's (rl_scenarios.track_scene)
         self.circles = np.zeros((0, 3))
         self.g_ref = -9.805                     # gz2 of the car at rest on flat ground
-        self.damage = float("nan")              # BeamNG's damage value at the end of the lap
+        self.damage = float("nan")              # what the lap added to BeamNG's damage value
+        self.damage0 = 0.0                      # the value at its start: being dropped there can dent
+                                                # the car (a bumper in a hollow: 4046, Log/102)
         # the policy: (observation, metres driven along the path) -> action (policy_function;
         # eval_beamng.py's constants and scripts have the same form), and the exploration's offset
         self.policy, self.offset = None, np.zeros(E.N_W)
@@ -238,10 +240,15 @@ class CarWorker(threading.Thread):
             if self.quit or not self.go.is_set():
                 return                                 # paused: settle again afterwards
             time.sleep(0.01)
+        self.damage0 = self.read_damage()
         self.t0 = self.clock.now()
         with self.lock:
             self.clear_episode()
             self.new_episode, self.mode = True, "drive"
+
+    def read_damage(self):
+        self.car.veh.sensors.poll("damage")
+        return float(self.car.veh.sensors["damage"]["damage"])
 
     def observe(self, rec):
         """What the policy sees (OBS_DIM numbers) with the car as in a control loop's record."""
@@ -310,8 +317,7 @@ class CarWorker(threading.Thread):
             outcome = "timeout"
         if outcome:
             car.veh.control(throttle=0.0, brake=0.5, steering=0.0, parkingbrake=1.0)
-            car.veh.sensors.poll("damage")
-            self.damage = float(car.veh.sensors["damage"]["damage"])
+            self.damage = self.read_damage() - self.damage0
         with self.lock:
             self.buf.append(rec)
             self.last, self.obs = rec, obs

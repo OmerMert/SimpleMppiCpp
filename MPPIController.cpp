@@ -24,7 +24,7 @@ MPPIController::MPPIController(
     double delta_t, double wheel_base, double max_steer_abs, double max_accel_abs,
     const MatrixXd& ref_path, int horizon_step_T, int number_of_samples_K,
     double param_exploration, double param_lambda, double param_alpha,
-    const Matrix2d& sigma, const Vector4d& stage_cost_weight,
+    const Matrix2d& sigma, double noise_correlation, const Vector4d& stage_cost_weight,
     const Vector4d& terminal_cost_weight,
     const std::vector<Obstacle>& obstacles_param,
     const float influence_radius, const float cbf_weight, const float decay_rate,
@@ -32,7 +32,8 @@ MPPIController::MPPIController(
     : dt(delta_t), L(wheel_base), max_steer(max_steer_abs), max_accel(max_accel_abs),
       ref_path(ref_path), T(horizon_step_T), K(number_of_samples_K),
       param_exploration(param_exploration), param_lambda(param_lambda), param_alpha(param_alpha),
-      Sigma(sigma), stage_cost_weight(stage_cost_weight), terminal_cost_weight(terminal_cost_weight), obstacles(obstacles_param),
+      Sigma(sigma), noise_correlation(noise_correlation),
+      stage_cost_weight(stage_cost_weight), terminal_cost_weight(terminal_cost_weight), obstacles(obstacles_param),
       influence_radius(influence_radius), cbf_weight(cbf_weight), decay_rate(decay_rate),
       direction_weight(direction_weight), direction_range(direction_range)
 {
@@ -45,6 +46,9 @@ MPPIController::MPPIController(
         throw std::runtime_error("Sigma matrix is not positive!");
     }
     cholesky_L = llt.matrixL();
+    if (!(noise_correlation >= 0.0 && noise_correlation < 1.0)) {
+        throw std::runtime_error("noise_correlation must be at least 0 and below 1!");
+    }
 }
 
 
@@ -258,19 +262,23 @@ Vector4d MPPIController::_get_nearest_waypoint(double x, double y, bool update_p
 }
 
 MatrixXd MPPIController::_calc_epsilon() {
-    int total_samples = K * T;
-    MatrixXd epsilon(total_samples, dim_u);
-    
-    // Sample from standard normal distribution
-    MatrixXd std_normal_noise(total_samples, dim_u);
-    for (int i = 0; i < total_samples; ++i) {
-        for (int j = 0; j < dim_u; ++j) {
-            std_normal_noise(i, j) = std_normal_dist(generator);
+    MatrixXd epsilon(K * T, dim_u);
+
+    // A sample's noise changes slowly along the horizon: every step keeps the share r of the step
+    // before and draws the rest anew (first-order autoregressive), so z stays ~ N(0, I) at every
+    // step. All drawn anew, left and right cancel out within a few steps, and hardly any sample
+    // leaves the last plan to the side (Log/101).
+    const double r = noise_correlation, fresh = std::sqrt(1.0 - r * r);
+    Vector2d z;
+    for (int k = 0; k < K; ++k) {
+        for (int t = 0; t < T; ++t) {
+            for (int j = 0; j < dim_u; ++j) {
+                const double drawn = std_normal_dist(generator);
+                z(j) = t == 0 ? drawn : r * z(j) + fresh * drawn;
+            }
+            // Transform to match desired covariance using Cholesky factor
+            epsilon.row(k * T + t) = (cholesky_L * z).transpose();
         }
-    }
-    // Transform to match desired covariance using Cholesky factor
-    for (int i = 0; i < total_samples; ++i) {
-        epsilon.row(i) = (cholesky_L * std_normal_noise.row(i).transpose()).transpose();
     }
 
     return epsilon;
